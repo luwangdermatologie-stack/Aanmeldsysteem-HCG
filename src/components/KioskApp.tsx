@@ -26,13 +26,17 @@ import {
   Settings,
   Monitor,
   CreditCard,
-  ZoomIn,
-  ZoomOut,
+  HelpCircle,
   Wifi,
   WifiOff
 } from 'lucide-react';
 import { VirtualKeyboard } from './VirtualKeyboard';
-import { formatBelgianTimeHM, formatBelgianTimeHMS } from '../services/belgianTime';
+import {
+  formatBelgianTimeHM,
+  formatBelgianTimeHMS,
+  getBelgianTimeParts,
+  getBelgianMinutesSinceMidnight
+} from '../services/belgianTime';
 
 interface KioskAppProps {
   doctors: Doctor[];
@@ -68,27 +72,6 @@ export default function KioskApp({
   const [currentScreen, setCurrentScreen] = useState<'home' | 'f1_patient_type' | 'f1_details' | 'f1_appointment' | 'f1_success' | 'f2_choice' | 'f2_patient_form' | 'f2_success' | 'help_form' | 'help_success'>('home');
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [currentTimeStr, setCurrentTimeStr] = useState('');
-
-  // Tablet readability scaling mode: 'normal' | 'large' (default 'large' for optimal tablet visibility)
-  const [textSizeMode, setTextSizeMode] = useState<'normal' | 'large'>(() => {
-    try {
-      const stored = localStorage.getItem('kiosk_text_size_mode');
-      if (stored === 'normal' || stored === 'large') return stored;
-    } catch (e) {
-      // Ignore
-    }
-    return 'large';
-  });
-
-  const handleToggleTextSize = () => {
-    const next = textSizeMode === 'large' ? 'normal' : 'large';
-    setTextSizeMode(next);
-    try {
-      localStorage.setItem('kiosk_text_size_mode', next);
-    } catch (e) {
-      // Ignore
-    }
-  };
 
   const [helpCooldown, setHelpCooldown] = useState(false);
 
@@ -389,9 +372,10 @@ export default function KioskApp({
   // Validation/Error feedback
   const [formError, setFormError] = useState('');
 
-  // Redirect Timer
+  // Redirect Timer & Flow 2 tracking
   const [countdown, setCountdown] = useState(10);
   const [isPatientLate, setIsPatientLate] = useState(false);
+  const [f2Choice, setF2Choice] = useState<'patient_info' | 'non_patient'>('patient_info');
   const [resolvedRoom, setResolvedRoom] = useState<'Gelijkvloers' | 'Bovenverdieping'>('Gelijkvloers');
   const timerRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -563,6 +547,7 @@ export default function KioskApp({
     setHelpDescription('');
     setFormError('');
     setIsPatientLate(false);
+    setF2Choice('patient_info');
     setCurrentScreen('home');
     setLangMenuOpen(false);
     setLang('NL');
@@ -613,14 +598,13 @@ export default function KioskApp({
     // Neither known nor new patients require national registry or ID card number
     setFormError('');
 
-    // Pre-initialize appointmentTime with a rounded upcoming slot if not set
+    // Pre-initialize appointmentTime with a rounded upcoming slot in Belgian time if not set
     if (!appointmentTime) {
-      const now = new Date();
-      const currentHour = now.getHours();
+      const { hour: currentHour, minute: currentMin } = getBelgianTimeParts();
       const clampedHour = Math.max(8, Math.min(18, currentHour));
       const hr = clampedHour.toString().padStart(2, '0');
-      const minRemainder = now.getMinutes() % 15;
-      const roundedMin = ((minRemainder > 7 ? now.getMinutes() + (15 - minRemainder) : now.getMinutes() - minRemainder) % 60).toString().padStart(2, '0');
+      const minRemainder = currentMin % 15;
+      const roundedMin = ((minRemainder > 7 ? currentMin + (15 - minRemainder) : currentMin - minRemainder) % 60).toString().padStart(2, '0');
       setAppointmentTime(`${hr}:${roundedMin}`);
     }
 
@@ -628,15 +612,14 @@ export default function KioskApp({
     setCurrentScreen('f1_appointment');
   };
 
-  // Compare entered time with current time to see if late (with a clinical grace period of 5 minutes)
+  // Compare entered time with current Belgian time to see if late (with a clinical grace period of 5 minutes)
   const checkIsLate = (enteredTime: string): boolean => {
     if (!enteredTime) return false;
-    const now = new Date();
     const [entHours, entMins] = enteredTime.split(':').map(Number);
     if (isNaN(entHours) || isNaN(entMins)) return false;
-    
-    // Set a clear comparison: compare hour and minute of today only!
-    const currentMinutesSinceMidnight = now.getHours() * 60 + now.getMinutes();
+
+    // Compare Belgian hour and minute of today only (consistent regardless of device timezone)
+    const currentMinutesSinceMidnight = getBelgianMinutesSinceMidnight();
     const enteredMinutesSinceMidnight = entHours * 60 + entMins;
 
     // A patient is only humanly/clinically late if they arrive MORE THAN 5 minutes after their appointment time.
@@ -716,6 +699,7 @@ export default function KioskApp({
   // Flow 2 (No appointment) - Step 2 Choice "Patient info" vs "Non-patient"
   const selectF2Choice = (choice: 'patient_info' | 'non_patient') => {
     playTone('tap');
+    setF2Choice(choice);
     if (choice === 'patient_info') {
       setCurrentScreen('f2_patient_form');
     } else {
@@ -790,9 +774,7 @@ export default function KioskApp({
 
   return (
     <div 
-      className={`relative flex flex-col justify-between bg-gradient-to-b from-[#f8fafc] via-[#f1f5f9] to-[#e2e8f0] text-slate-800 select-none transition-all duration-300 w-full min-h-screen p-4 sm:p-7 md:p-10 overflow-y-auto ${
-        textSizeMode === 'large' ? 'kiosk-tablet-large' : ''
-      } ${
+      className={`relative flex flex-col justify-between bg-gradient-to-b from-[#f8fafc] via-[#f1f5f9] to-[#e2e8f0] text-slate-800 select-none transition-all duration-300 w-full min-h-screen p-4 sm:p-7 md:p-10 overflow-y-auto kiosk-tablet-large ${
         showVirtualKeyboard ? 'pb-72 sm:pb-80 md:pb-96' : ''
       }`}
       dir={isCurrentRtl ? 'rtl' : 'ltr'}
@@ -806,34 +788,7 @@ export default function KioskApp({
       )}
 
       {/* High-End Clinic Brand Header Decorator - Apple Glass Bar */}
-      <div className="flex justify-between items-center border-b border-black/5 pb-3 mb-3">
-        <div className="flex items-center gap-2">
-          {/* Tablet Big Font / Readability Toggle */}
-          <button
-            id="btn-kiosk-toggle-zoom"
-            type="button"
-            onClick={handleToggleTextSize}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border transition-all text-xs font-semibold cursor-pointer shadow-2xs backdrop-blur-xs ${
-              textSizeMode === 'large'
-                ? 'bg-blue-500/10 border-blue-500/30 text-[#0071E3]'
-                : 'bg-white/70 border-black/5 text-slate-600 hover:text-slate-900'
-            }`}
-            title={textSizeMode === 'large' ? 'Klik voor standaard weergave' : 'Klik voor extra grote tabletweergave'}
-          >
-            {textSizeMode === 'large' ? (
-              <>
-                <ZoomOut className="h-4 w-4 text-[#0071E3]" />
-                <span className="font-bold">Grote letters: AAN</span>
-              </>
-            ) : (
-              <>
-                <ZoomIn className="h-4 w-4 text-slate-500" />
-                <span>Tekst vergroten (Tablet)</span>
-              </>
-            )}
-          </button>
-        </div>
-
+      <div className="flex justify-end items-center border-b border-black/5 pb-3 mb-3">
         <div className="flex items-center gap-2 font-mono text-slate-600">
           <span className="flex items-center gap-1.5 bg-white/80 px-3.5 py-1.5 rounded-full border border-black/5 shadow-2xs backdrop-blur-xs font-bold text-sm">
             <Clock className="h-4 w-4 text-[#0071E3]" />
@@ -877,6 +832,19 @@ export default function KioskApp({
                 <span className="text-xs sm:text-sm font-medium text-slate-500 mt-2 text-center max-w-[240px]">
                   Aangemeld voor inlichtingen of levering
                 </span>
+              </button>
+            </div>
+
+            <div className="mt-6 flex justify-center">
+              <button
+                id="btn-kiosk-help-home"
+                type="button"
+                onClick={handleHelpClick}
+                disabled={helpCooldown}
+                className="inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-2xl bg-amber-50 hover:bg-amber-100 active:scale-95 disabled:opacity-60 text-amber-900 border border-amber-300/80 shadow-sm font-bold text-sm sm:text-base transition cursor-pointer disabled:cursor-not-allowed"
+              >
+                <HelpCircle className="h-5 w-5 text-amber-600 shrink-0" />
+                <span>{t.helpBtnText}</span>
               </button>
             </div>
           </div>
@@ -1353,11 +1321,11 @@ export default function KioskApp({
             </h2>
             
             <p className="text-slate-600 text-base sm:text-lg leading-relaxed max-w-lg mx-auto mb-6">
-              {firstName === 'Bezoeker/Leverancier' ? t.nonPatientSuccessMsg : t.noApptSuccessMsg}
+              {f2Choice === 'non_patient' ? t.nonPatientSuccessMsg : t.noApptSuccessMsg}
             </p>
 
             {/* Extra instructie voor patiënten: identiteitskaart klaarlaten */}
-            {firstName !== 'Bezoeker/Leverancier' && (
+            {f2Choice !== 'non_patient' && (
               <div className="mx-auto max-w-[540px] p-4 sm:p-5 rounded-2xl bg-amber-50/95 text-amber-950 border-2 border-amber-300 shadow-md mb-6 flex items-center gap-3.5 text-start animate-fade-in ring-2 ring-amber-400/20">
                 <div className="h-11 w-11 rounded-2xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
                   <CreditCard className="h-6 w-6 stroke-[2.2]" />
@@ -1506,21 +1474,19 @@ export default function KioskApp({
         className={`flex items-center gap-2.5 sm:gap-3 border-t border-black/5 pt-3 mt-3 select-none flex-wrap ${isCurrentRtl ? 'justify-start' : 'justify-end'}`}
         dir={isCurrentRtl ? 'rtl' : 'ltr'}
       >
-        {/* Quick Text Size Toggle in Bottom Bar */}
-        <button
-          id="btn-kiosk-toggle-zoom-bottom"
-          type="button"
-          onClick={handleToggleTextSize}
-          className={`flex items-center gap-2 text-xs sm:text-sm transition-all duration-200 font-bold cursor-pointer py-2 px-4 rounded-full border backdrop-blur-xs ${
-            textSizeMode === 'large'
-              ? 'bg-blue-600 text-white border-blue-500 shadow-sm'
-              : 'text-slate-700 hover:text-slate-900 bg-white/80 border-black/10 hover:bg-white shadow-2xs'
-          }`}
-          title="Schakel tussen standaard en grote tablet-weergave"
-        >
-          {textSizeMode === 'large' ? <ZoomOut className="h-4 w-4" /> : <ZoomIn className="h-4 w-4 text-[#0071E3]" />}
-          <span>{textSizeMode === 'large' ? 'Tekst: Extra Groot' : 'Tekst: Standaard'}</span>
-        </button>
+        {/* Help button on sub-screens so visitors can ask for assistance at any step */}
+        {currentScreen !== 'home' && currentScreen !== 'help_form' && currentScreen !== 'help_success' && (
+          <button
+            id="btn-kiosk-help-bottom"
+            type="button"
+            onClick={handleHelpClick}
+            disabled={helpCooldown}
+            className="flex items-center gap-2 text-xs sm:text-sm transition-all duration-200 font-bold cursor-pointer py-2 px-4 rounded-full border backdrop-blur-xs bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300/80 shadow-2xs disabled:opacity-50"
+          >
+            <HelpCircle className="h-4 w-4 text-amber-600" />
+            <span>{t.helpBtnText}</span>
+          </button>
+        )}
 
         {/* Toggle Virtual Keyboard Button */}
         <button

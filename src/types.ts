@@ -55,6 +55,7 @@ export interface SystemConfig {
   gdprAutoAnonymize?: boolean; // Nightly / periodic auto-anonymization
   gdprRetentionHours?: number; // E.g. 24, 48, 72 hours
   lastGdprRun?: string; // ISO timestamp
+  lastDailyCleanupDate?: string; // YYYY-MM-DD centrale stempel tegen dubbele dagelijkse opschoning over meerdere PC's
   // Google Sheets Timesheet & Leave Planning Weekly Backup (Every Sunday)
   googleSheetsBackupEnabled?: boolean; // Wekelijkse auto backup op zondag
   googleSheetsBackupFrequency?: 'weekly'; // Wekelijks op zondag
@@ -75,6 +76,8 @@ export interface SystemConfig {
 export interface TeamsNotification {
   id: string;
   timestamp: string;
+  date?: string; // YYYY-MM-DD in Europe/Brussels for midnight cleanup
+  createdAt?: string; // ISO timestamp
   targetDoctor?: string;
   targetStaff?: string;
   sender?: string;
@@ -91,6 +94,8 @@ export interface Timesheet {
   clockIn: string; // ISO date string
   clockOut: string | null; // ISO date string or null
   date: string; // YYYY-MM-DD
+  deleted?: boolean;
+  deletedAt?: string;
 }
 
 // ==========================================
@@ -142,6 +147,9 @@ export interface LeaveRequest {
   status: LeaveStatus; // 'aangevraagd' | 'goedgekeurd' | 'afgekeurd' | 'on_hold'
   note?: string; // Optionele toelichting of planner opmerking
   created_at?: string;
+  updated_at?: string;
+  deleted?: boolean;
+  deletedAt?: string;
 }
 
 export interface GeneralComment {

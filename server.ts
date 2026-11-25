@@ -118,7 +118,8 @@ async function startServer() {
 
   // 1. Controller: Validate Leave Request against Fixed Weekly Schedule & Role
   app.post("/api/leave/validate", (req, res) => {
-    const { staff, date, slot, type } = req.body;
+    const { staff, slot, type } = req.body;
+    const date = req.body.date || req.body.dateStr;
 
     if (!staff) {
       return res.status(400).json({ valid: false, error: "Geen personeelslid opgegeven." });
@@ -202,6 +203,7 @@ async function startServer() {
     comments: any[];
     todos: any[];
     overrides: Record<string, string>;
+    deletedIds: string[];
   } {
     try {
       if (!fs.existsSync(path.dirname(LEAVE_STORE_FILE))) {
@@ -210,18 +212,23 @@ async function startServer() {
       if (fs.existsSync(LEAVE_STORE_FILE)) {
         const raw = fs.readFileSync(LEAVE_STORE_FILE, "utf-8");
         const parsed = JSON.parse(raw);
+        const deletedIds: string[] = Array.isArray(parsed?.deletedIds) ? parsed.deletedIds : [];
+        const deletedSet = new Set(deletedIds);
         return {
           staff: Array.isArray(parsed?.staff) ? parsed.staff : [],
-          requests: Array.isArray(parsed?.requests) ? parsed.requests : [],
+          requests: Array.isArray(parsed?.requests)
+            ? parsed.requests.filter((r: any) => r && r.id && !r.deleted && !deletedSet.has(r.id))
+            : [],
           comments: Array.isArray(parsed?.comments) ? parsed.comments : [],
           todos: Array.isArray(parsed?.todos) ? parsed.todos : [],
-          overrides: parsed?.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : {}
+          overrides: parsed?.overrides && typeof parsed.overrides === 'object' ? parsed.overrides : {},
+          deletedIds
         };
       }
     } catch (e) {
       console.warn("[Server Leave Store] Read error:", e);
     }
-    return { staff: [], requests: [], comments: [], todos: [], overrides: {} };
+    return { staff: [], requests: [], comments: [], todos: [], overrides: {}, deletedIds: [] };
   }
 
   function writeLeaveStore(data: any) {
@@ -249,16 +256,40 @@ async function startServer() {
       ? payload 
       : (Array.isArray(payload?.requests) ? payload.requests : (payload?.request ? [payload.request] : [payload]));
 
+    const deletedSet = new Set(store.deletedIds || []);
+    const now = new Date().toISOString();
     itemsToSave.forEach(newItem => {
       if (!newItem || !newItem.id) return;
+      if (newItem.deleted === true) {
+        deletedSet.add(newItem.id);
+        store.requests = store.requests.filter(r => r.id !== newItem.id);
+        return;
+      }
+      // Explicit restore or creation removes tombstone
+      deletedSet.delete(newItem.id);
       const idx = store.requests.findIndex(r => r.id === newItem.id);
       if (idx >= 0) {
-        store.requests[idx] = { ...store.requests[idx], ...newItem };
+        // Clean out empty/undefined strings so partial updates (e.g. status or note only) do not erase existing fields
+        const cleanedItem = Object.fromEntries(
+          Object.entries(newItem).filter(([_, v]) => v !== undefined && v !== '' && v !== null)
+        );
+        store.requests[idx] = {
+          ...store.requests[idx],
+          ...cleanedItem,
+          deleted: false,
+          updated_at: newItem.updated_at || now
+        };
       } else {
-        store.requests.push(newItem);
+        store.requests.push({
+          ...newItem,
+          deleted: false,
+          created_at: newItem.created_at || now,
+          updated_at: newItem.updated_at || now
+        });
       }
     });
 
+    store.deletedIds = Array.from(deletedSet).slice(-2000);
     writeLeaveStore(store);
     res.json({ success: true, count: store.requests.length });
   });
@@ -268,6 +299,9 @@ async function startServer() {
     const { id } = req.params;
     const store = readLeaveStore();
     store.requests = store.requests.filter(r => r.id !== id);
+    const deletedSet = new Set(store.deletedIds || []);
+    if (id) deletedSet.add(id);
+    store.deletedIds = Array.from(deletedSet).slice(-2000);
     writeLeaveStore(store);
     res.json({ success: true, count: store.requests.length });
   });
@@ -278,6 +312,11 @@ async function startServer() {
     const idSet = new Set(ids);
     const store = readLeaveStore();
     store.requests = store.requests.filter(r => !idSet.has(r.id));
+    const deletedSet = new Set(store.deletedIds || []);
+    ids.forEach(id => {
+      if (id) deletedSet.add(id);
+    });
+    store.deletedIds = Array.from(deletedSet).slice(-2000);
     writeLeaveStore(store);
     res.json({ success: true, count: store.requests.length });
   });
@@ -364,19 +403,195 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  // 2. Cascade Delete Specification endpoint & verification
-  app.post("/api/leave/staff/:id/cascade-delete-info", (req, res) => {
-    const { id } = req.params;
+  // =========================================================================
+  // PERSISTENT TIMESHEETS STORE (CROSS-DEVICE SYNC & ZERO-LATENCY FALLBACK)
+  // =========================================================================
+  const TIMESHEETS_STORE_FILE = path.resolve(process.cwd(), "data", "timesheets_store.json");
+
+  function readTimesheetsStore(): any[] {
+    try {
+      if (!fs.existsSync(path.dirname(TIMESHEETS_STORE_FILE))) {
+        fs.mkdirSync(path.dirname(TIMESHEETS_STORE_FILE), { recursive: true });
+      }
+      if (fs.existsSync(TIMESHEETS_STORE_FILE)) {
+        const raw = fs.readFileSync(TIMESHEETS_STORE_FILE, "utf-8");
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+        if (parsed && Array.isArray(parsed.timesheets)) {
+          return parsed.timesheets;
+        }
+      }
+    } catch (e) {
+      console.warn("[Server Timesheets Store] Read error:", e);
+    }
+    return [];
+  }
+
+  const TIMESHEETS_TOMBSTONES_FILE = path.resolve(process.cwd(), "data", "timesheets_tombstones.json");
+
+  function readTimesheetTombstones(): string[] {
+    try {
+      if (fs.existsSync(TIMESHEETS_TOMBSTONES_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(TIMESHEETS_TOMBSTONES_FILE, "utf-8"));
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  }
+
+  function writeTimesheetTombstones(ids: string[]) {
+    try {
+      if (!fs.existsSync(path.dirname(TIMESHEETS_TOMBSTONES_FILE))) {
+        fs.mkdirSync(path.dirname(TIMESHEETS_TOMBSTONES_FILE), { recursive: true });
+      }
+      fs.writeFileSync(TIMESHEETS_TOMBSTONES_FILE, JSON.stringify(ids.slice(-2000), null, 2), "utf-8");
+    } catch (e) {
+      console.error("[Server Timesheets Tombstones] Write error:", e);
+    }
+  }
+
+  function writeTimesheetsStore(items: any[]) {
+    try {
+      if (!fs.existsSync(path.dirname(TIMESHEETS_STORE_FILE))) {
+        fs.mkdirSync(path.dirname(TIMESHEETS_STORE_FILE), { recursive: true });
+      }
+      fs.writeFileSync(TIMESHEETS_STORE_FILE, JSON.stringify(items, null, 2), "utf-8");
+    } catch (e) {
+      console.error("[Server Timesheets Store] Write error:", e);
+    }
+  }
+
+  // GET all timesheets + shared tombstones with server timestamp for immediate synchronization
+  app.get("/api/timesheets", (req, res) => {
+    const tombstones = readTimesheetTombstones();
+    const tombstoneSet = new Set(tombstones);
+    const list = readTimesheetsStore().filter(ts => ts && ts.id && !ts.deleted && !tombstoneSet.has(ts.id));
+    list.sort((a, b) => (b.clockIn || '').localeCompare(a.clockIn || ''));
     res.json({
-      status: "ready",
-      targetStaffId: id,
-      cascadeEntities: [
-        "staffMember (inclusief vast werkschema)",
-        "leaveRequests (alle historische en toekomstige verlofaanvragen)",
-        "generalComments (alle opmerkingen geschreven door dit personeelslid)"
-      ]
+      success: true,
+      count: list.length,
+      timesheets: list,
+      deletedIds: tombstones,
+      serverTime: new Date().toISOString()
     });
   });
+
+  // GET currently open/active timesheets (clockOut is null or empty)
+  app.get("/api/timesheets/active-status", (req, res) => {
+    const tombstoneSet = new Set(readTimesheetTombstones());
+    const list = readTimesheetsStore().filter(ts => ts && ts.id && !ts.deleted && !tombstoneSet.has(ts.id));
+    const active = list.filter(ts => !ts.clockOut);
+    res.json({
+      success: true,
+      count: active.length,
+      activeTimesheets: active,
+      serverTime: new Date().toISOString()
+    });
+  });
+
+  // POST create or update timesheet(s)
+  app.post("/api/timesheets", (req, res) => {
+    const payload = req.body;
+    const store = readTimesheetsStore();
+    const tombstoneSet = new Set(readTimesheetTombstones());
+    const itemsToSave: any[] = Array.isArray(payload)
+      ? payload
+      : (Array.isArray(payload?.timesheets) ? payload.timesheets : (payload?.timesheet ? [payload.timesheet] : [payload]));
+
+    const now = new Date().toISOString();
+    itemsToSave.forEach(newItem => {
+      if (!newItem || !newItem.id) return;
+      if (newItem.deleted === true) {
+        tombstoneSet.add(newItem.id);
+        const delIdx = store.findIndex(t => t.id === newItem.id);
+        if (delIdx >= 0) store.splice(delIdx, 1);
+        return;
+      }
+      tombstoneSet.delete(newItem.id);
+      const idx = store.findIndex(t => t.id === newItem.id);
+      if (idx >= 0) {
+        // Clean out undefined fields so partial updates do not erase existing values
+        const cleanedItem = Object.fromEntries(
+          Object.entries(newItem).filter(([_, v]) => v !== undefined)
+        );
+        store[idx] = {
+          ...store[idx],
+          ...cleanedItem,
+          deleted: false,
+          updated_at: newItem.updated_at || now
+        };
+      } else {
+        store.push({
+          ...newItem,
+          deleted: false,
+          created_at: newItem.created_at || now,
+          updated_at: newItem.updated_at || now
+        });
+      }
+    });
+
+    writeTimesheetTombstones(Array.from(tombstoneSet));
+    writeTimesheetsStore(store);
+    res.json({ success: true, count: store.length, savedCount: itemsToSave.length });
+  });
+
+  // POST batch sync timesheets from client / Firestore (never resurrects deleted tombstones)
+  app.post("/api/timesheets/sync-batch", (req, res) => {
+    const payload = req.body;
+    const incoming: any[] = Array.isArray(payload) ? payload : (payload?.timesheets || []);
+    if (!Array.isArray(incoming)) {
+      return res.status(400).json({ error: "Invalid timesheets payload, expected array" });
+    }
+    const store = readTimesheetsStore();
+    const tombstoneSet = new Set(readTimesheetTombstones());
+    const map = new Map<string, any>();
+    store.forEach(item => {
+      if (item && item.id && !item.deleted && !tombstoneSet.has(item.id)) {
+        map.set(item.id, item);
+      }
+    });
+    incoming.forEach(item => {
+      if (!item || !item.id) return;
+      if (item.deleted === true) {
+        tombstoneSet.add(item.id);
+        map.delete(item.id);
+        return;
+      }
+      if (tombstoneSet.has(item.id)) {
+        return; // Prevent stale offline PC from resurrecting a deleted timesheet
+      }
+      const existing = map.get(item.id);
+      if (existing) {
+        map.set(item.id, {
+          ...existing,
+          ...item,
+          clockOut: item.clockOut !== undefined ? item.clockOut : existing.clockOut
+        });
+      } else {
+        map.set(item.id, item);
+      }
+    });
+    const updated = Array.from(map.values());
+    writeTimesheetTombstones(Array.from(tombstoneSet));
+    writeTimesheetsStore(updated);
+    res.json({ success: true, count: updated.length });
+  });
+
+  // DELETE timesheet by id (records shared tombstone)
+  app.delete("/api/timesheets/:id", (req, res) => {
+    const { id } = req.params;
+    let store = readTimesheetsStore();
+    const beforeCount = store.length;
+    store = store.filter(t => t.id !== id);
+    const tombstoneSet = new Set(readTimesheetTombstones());
+    if (id) tombstoneSet.add(id);
+    writeTimesheetTombstones(Array.from(tombstoneSet));
+    writeTimesheetsStore(store);
+    res.json({ success: true, deleted: beforeCount !== store.length, count: store.length });
+  });
+
 
   // =========================================================================
   // GOOGLE SHEETS WEKELIJKSE BACKUP CRONJOB (ZONDAG 23:59)
@@ -437,13 +652,30 @@ async function startServer() {
     }
   });
 
-  // Automated scheduled cron job runner: Runs check every 60 seconds for Sunday 23:59
+  // Automated scheduled cron job runner: Runs check every 60 seconds for Sunday 23:59 (Europe/Brussels)
   let lastCronExecutionDateStr = "";
   setInterval(() => {
     const now = new Date();
-    // Sunday is day 0
-    if (now.getDay() === 0 && now.getHours() === 23 && now.getMinutes() === 59) {
-      const todayDateStr = now.toISOString().slice(0, 10);
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Europe/Brussels',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(now);
+    const map: Record<string, string> = {};
+    for (const p of parts) {
+      map[p.type] = p.value;
+    }
+    const brusselsHour = Number(map.hour === '24' ? '0' : map.hour);
+    const brusselsMinute = Number(map.minute);
+    const isSunday = map.weekday === 'Sun';
+
+    if (isSunday && brusselsHour === 23 && brusselsMinute === 59) {
+      const todayDateStr = `${map.year}-${map.month}-${map.day}`;
       if (lastCronExecutionDateStr !== todayDateStr) {
         lastCronExecutionDateStr = todayDateStr;
         console.log(`[Cron Scheduler] Wekelijkse zondagavond Google Sheets backup gestart om 23:59 (${now.toISOString()})...`);
@@ -455,18 +687,27 @@ async function startServer() {
     }
   }, 60000);
 
+  // Return clean JSON 404 for unknown /api/* routes instead of falling through to SPA index.html
+  app.use("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found" });
+  });
+
   // Attach Vite middleware for real-time asset serving in development
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        allowedHosts: true,
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

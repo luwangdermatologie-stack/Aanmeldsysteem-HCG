@@ -3,22 +3,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Patient, Doctor, ActiveStaff, SystemConfig, TeamsNotification, Timesheet, StaffMember, LeaveRequest } from './types';
 import KioskApp from './components/KioskApp';
 import AdminDashboard from './components/AdminDashboard';
 import PinLockModal from './components/PinLockModal';
 import MobileTimesheetApp from './components/MobileTimesheetApp';
 import { UpdateNotificationBanner } from './components/UpdateNotificationBanner';
-import { executeGdprAnonymization } from './services/gdprService';
+import { executeDailyMidnightCleanup, getNotificationBelgianDate } from './services/gdprService';
 import { getAccessToken, backupTimesheetsToGoogleSheets } from './services/googleSheetsService';
 import { backupLeaveToGoogleSheets } from './services/leaveSheetsBackup';
 import { syncStaffBetweenConfigAndLeave, isDummyPersonnel } from './services/leaveService';
+import { hasBackendApi } from './services/apiCapability';
+import {
+  fetchServerTimesheetsSyncData,
+  postServerTimesheet,
+  deleteServerTimesheet,
+  syncServerTimesheetsBatch
+} from './services/timesheetSync';
 import { 
   getBelgianDateString, 
   formatBelgianTimeHM, 
   formatBelgianTimeHMS, 
-  getBelgianHour 
+  getBelgianHour,
+  getBelgianMinutesSinceMidnight,
+  getMsUntilNextBelgianMidnight
 } from './services/belgianTime';
 import { 
   Monitor, 
@@ -36,8 +45,8 @@ import {
   Unlock,
   Smartphone
 } from 'lucide-react';
-import { db, col, docRef, getDetectedEnvironment, initializeDatabaseIfEmpty, handleFirestoreError, OperationType, sanitizeForFirestore } from './firebase';
-import { doc, setDoc, updateDoc, deleteDoc, onSnapshot, writeBatch, getDocs } from 'firebase/firestore';
+import { col, docRef, getDetectedEnvironment, initializeDatabaseIfEmpty, handleFirestoreError, OperationType, sanitizeForFirestore, isQuotaExceededError, commitBatchedDeletes, commitBatchedOps } from './firebase';
+import { setDoc, updateDoc, deleteDoc, onSnapshot, getDoc, getDocs, query, limit, orderBy, type DocumentReference } from 'firebase/firestore';
 
 const DELETED_TS_STORAGE_KEY = 'hcg_deleted_timesheet_ids';
 
@@ -117,7 +126,119 @@ export default function App() {
     return params.get('lock') === 'true' || params.get('hideHeader') === 'true';
   });
 
-  // Listen for back/forward navigation and hash change
+  // Persist viewMode
+  useEffect(() => {
+    try {
+      localStorage.setItem('derm_reception_viewmode', viewMode);
+    } catch (e) {
+      // Ignore
+    }
+  }, [viewMode]);
+  
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [currentEnv, setCurrentEnv] = useState<string>(getDetectedEnvironment());
+
+  useEffect(() => {
+    const handleEnvChange = (e: any) => {
+      const newEnv = e.detail?.environment || getDetectedEnvironment();
+      setCurrentEnv(newEnv);
+    };
+    window.addEventListener('hcg_environment_changed', handleEnvChange);
+    return () => window.removeEventListener('hcg_environment_changed', handleEnvChange);
+  }, []);
+
+  // State synchronized with Firebase Firestore & environment-scoped localStorage resilient backup
+  const [patients, setPatients] = useState<Patient[]>(() => {
+    try {
+      const todayStr = getBelgianDateString();
+      const env = getDetectedEnvironment();
+      const cached = localStorage.getItem(`derm_patients_store_${env}`) || localStorage.getItem('derm_patients_store');
+      if (cached) {
+        const list: Patient[] = JSON.parse(cached);
+        // Automatically start with an empty waiting list on a new day by filtering out prior dates
+        return list.filter(p => p && p.arrivalDate === todayStr);
+      }
+    } catch {
+      return [];
+    }
+    return [];
+  });
+  const [doctors, setDoctors] = useState<Doctor[]>(() => {
+    try {
+      const env = getDetectedEnvironment();
+      const cached = localStorage.getItem(`derm_doctors_store_${env}`) || localStorage.getItem('derm_doctors_store');
+      return cached ? JSON.parse(cached) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [staff, setStaff] = useState<ActiveStaff[]>(() => {
+    try {
+      const env = getDetectedEnvironment();
+      const cached = localStorage.getItem(`derm_staff_store_${env}`) || localStorage.getItem('derm_staff_store');
+      return cached ? JSON.parse(cached) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [timesheets, setTimesheets] = useState<Timesheet[]>(() => {
+    try {
+      const deletedIds = getDeletedTimesheetIds();
+      const env = getDetectedEnvironment();
+      const cached = localStorage.getItem(`derm_timesheets_store_${env}`) || localStorage.getItem('derm_timesheets_store');
+      if (cached) {
+        const list: Timesheet[] = JSON.parse(cached);
+        return list.filter(ts => ts && ts.id && !deletedIds.has(ts.id));
+      }
+    } catch (e) {
+      console.warn("Could not read local timesheets store", e);
+    }
+    return [];
+  });
+  const [systemConfig, setSystemConfig] = useState<SystemConfig>(() => {
+    try {
+      const env = getDetectedEnvironment();
+      const cached = localStorage.getItem(`derm_config_store_${env}`) || localStorage.getItem('derm_config_store');
+      return cached ? JSON.parse(cached) : {
+        currentDagdeel: 'ochtend',
+        activeStaffId: '',
+        teamsWebhookUrl: ''
+      };
+    } catch {
+      return {
+        currentDagdeel: 'ochtend',
+        activeStaffId: '',
+        teamsWebhookUrl: ''
+      };
+    }
+  });
+  const [notifications, setNotifications] = useState<TeamsNotification[]>(() => {
+    try {
+      const todayStr = getBelgianDateString();
+      const env = getDetectedEnvironment();
+      const cached = localStorage.getItem(`derm_notifications_store_${env}`) || localStorage.getItem('derm_notifications_store');
+      if (cached) {
+        const list: TeamsNotification[] = JSON.parse(cached);
+        // Automatically start each day with clean Teams logs by excluding previous days
+        return list.filter(n => n && getNotificationBelgianDate(n) === todayStr);
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  });
+
+  // Keep refs for security enforcement inside popstate/hashchange without restarting listeners
+  const kioskLockedRef = useRef<boolean>(!!systemConfig.kioskLocked);
+  const viewModeRef = useRef(viewMode);
+  useEffect(() => {
+    kioskLockedRef.current = !!systemConfig.kioskLocked;
+  }, [systemConfig.kioskLocked]);
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+  }, [viewMode]);
+
+  // Listen for back/forward navigation and hash change (with strict PIN lock enforcement!)
   useEffect(() => {
     const handlePopOrHashChange = () => {
       const params = new URLSearchParams(window.location.search);
@@ -125,19 +246,34 @@ export default function App() {
       const pathname = (window.location.pathname || '').toLowerCase();
       const view = (params.get('view') || params.get('app') || '').toLowerCase();
 
+      let targetView: 'split' | 'kiosk' | 'admin' | 'tiktijden' | null = null;
       if (
-        view === 'tiktijden' || 
-        view === 'clockin' || 
-        view === 'timesheet' || 
+        view === 'tiktijden' ||
+        view === 'clockin' ||
+        view === 'timesheet' ||
         view === 'timesheets' ||
-        hash.includes('tiktijden') || 
+        hash.includes('tiktijden') ||
         hash.includes('clockin') ||
         pathname.endsWith('/tiktijden')
       ) {
-        setViewMode('tiktijden');
+        targetView = 'tiktijden';
       } else if (view === 'kiosk' || view === 'admin' || view === 'split') {
-        setViewMode(view);
+        targetView = view;
       }
+
+      if (!targetView) return;
+
+      // Prevent browser Back/Forward button from bypassing Kiosk PIN lock
+      if (kioskLockedRef.current && (viewModeRef.current === 'kiosk' || targetView === 'admin' || targetView === 'split')) {
+        try {
+          const url = new URL(window.location.href);
+          url.searchParams.set('view', viewModeRef.current);
+          window.history.replaceState({}, '', url.toString());
+        } catch {}
+        return;
+      }
+
+      setViewMode(targetView);
     };
 
     window.addEventListener('popstate', handlePopOrHashChange);
@@ -148,71 +284,183 @@ export default function App() {
     };
   }, []);
 
-  // Persist viewMode
-  useEffect(() => {
-    try {
-      localStorage.setItem('derm_reception_viewmode', viewMode);
-    } catch (e) {
-      // Ignore
-    }
-  }, [viewMode]);
-  
-  // State synchronized with Firebase Firestore & localStorage resilient backup
-  const [patients, setPatients] = useState<Patient[]>([]);
-  const [doctors, setDoctors] = useState<Doctor[]>([]);
-  const [staff, setStaff] = useState<ActiveStaff[]>([]);
-  const [timesheets, setTimesheets] = useState<Timesheet[]>(() => {
-    try {
-      const deletedIds = getDeletedTimesheetIds();
-      const cached = localStorage.getItem('derm_timesheets_store');
-      if (cached) {
-        const list: Timesheet[] = JSON.parse(cached);
-        return list.filter(ts => ts && ts.id && !deletedIds.has(ts.id));
-      }
-    } catch (e) {
-      console.warn("Could not read local timesheets store", e);
-    }
-    return [];
-  });
-  const [systemConfig, setSystemConfig] = useState<SystemConfig>({
-    currentDagdeel: 'ochtend',
-    activeStaffId: '',
-    teamsWebhookUrl: ''
-  });
-  const [notifications, setNotifications] = useState<TeamsNotification[]>([]);
-
   // Initialize DB once on mount
   useEffect(() => {
     initializeDatabaseIfEmpty();
   }, []);
 
-  // Periodic & Daily GDPR Anonymization (Retention cleanup based on retention hours)
+  // Daily Midnight Automatic Cleanup (00:00 Europe/Brussels):
+  // Permanently deletes ALL previous-day patients from the live overview AND ALL previous-day Teams logs.
+  // Self-healing across multiple clinic PCs: if old items still remain in Firestore, they are always purged
+  // even if another PC stamped lastDailyCleanupDate earlier; once clean, 0 extra reads/writes happen all day.
+  const patientsRef = useRef<Patient[]>(patients);
+  const notificationsRef = useRef<TeamsNotification[]>(notifications);
+  const systemConfigRef = useRef<SystemConfig>(systemConfig);
+  const configLoadedRef = useRef<boolean>(false);
+  const isPurgingDailyDataRef = useRef<boolean>(false);
+  const lastObservedDateRef = useRef<string>(getBelgianDateString());
+
   useEffect(() => {
-    const checkAndRunGdpr = async () => {
-      if (systemConfig.gdprAutoAnonymize === false) return;
+    patientsRef.current = patients;
+  }, [patients]);
+  useEffect(() => {
+    notificationsRef.current = notifications;
+  }, [notifications]);
+  useEffect(() => {
+    systemConfigRef.current = systemConfig;
+  }, [systemConfig]);
+  useEffect(() => {
+    configLoadedRef.current = false;
+  }, [currentEnv]);
 
-      const now = new Date();
-      const lastRun = systemConfig.lastGdprRun ? new Date(systemConfig.lastGdprRun).getTime() : 0;
-      const hoursSinceLastRun = (now.getTime() - lastRun) / (1000 * 60 * 60);
+  const removeLocalPatientsByIds = useCallback((deletedIds: string[]) => {
+    if (deletedIds.length === 0) return;
+    const idSet = new Set(deletedIds);
+    setPatients(prev => {
+      const next = prev.filter(p => !idSet.has(p.id));
+      try {
+        localStorage.setItem(`derm_patients_store_${currentEnv}`, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, [currentEnv]);
 
-      // Run if more than 12 hours have passed, or never ran
-      if (hoursSinceLastRun >= 12 || lastRun === 0) {
-        try {
-          console.log("Executing periodic GDPR retention anonymization...");
-          await executeGdprAnonymization(systemConfig.gdprRetentionHours || 24);
-        } catch (err) {
-          console.error("GDPR automated retention scan failed:", err);
-        }
+  const removeLocalNotificationsByIds = useCallback((deletedIds: string[]) => {
+    if (deletedIds.length === 0) return;
+    const idSet = new Set(deletedIds);
+    setNotifications(prev => {
+      const next = prev.filter(n => !idSet.has(n.id));
+      try {
+        localStorage.setItem(`derm_notifications_store_${currentEnv}`, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, [currentEnv]);
+
+  const checkAndPurgeDailyData = useCallback(async (forceFullSweep: boolean = false) => {
+    if (systemConfigRef.current?.gdprAutoAnonymize === false) return;
+    if (isPurgingDailyDataRef.current) return;
+
+    const todayStr = getBelgianDateString();
+    lastObservedDateRef.current = todayStr;
+
+    const oldPatients = patientsRef.current.filter(p => !p.arrivalDate || p.arrivalDate < todayStr);
+    const oldNotifications = notificationsRef.current.filter(n => {
+      const notifDate = getNotificationBelgianDate(n);
+      return !notifDate || notifDate < todayStr;
+    });
+
+    const needsDailySweep =
+      forceFullSweep ||
+      (configLoadedRef.current && systemConfigRef.current?.lastDailyCleanupDate !== todayStr);
+
+    if (oldPatients.length === 0 && oldNotifications.length === 0 && !needsDailySweep) {
+      return;
+    }
+
+    isPurgingDailyDataRef.current = true;
+    try {
+      // 1. Instantly clean local state & localStorage so the live overview and Teams logs are empty right away
+      if (oldPatients.length > 0) {
+        removeLocalPatientsByIds(oldPatients.map(p => p.id));
+      }
+      if (oldNotifications.length > 0) {
+        removeLocalNotificationsByIds(oldNotifications.map(n => n.id));
+      }
+
+      // 2. Skip Firestore writes while offline (will automatically retry on 'online' / next check)
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+
+      // 3. Authoritative Firestore sweep of BOTH patients and Teams notifications from prior days
+      const result = await executeDailyMidnightCleanup({
+        onLocalPatientsDelete: removeLocalPatientsByIds,
+        onLocalNotificationsDelete: removeLocalNotificationsByIds
+      });
+
+      if (result.deletedPatients > 0 || result.deletedNotifications > 0) {
+        console.log(
+          `[Middernacht Opschoning] ${result.deletedPatients} patiënt(en) en ${result.deletedNotifications} Teams-log(s) van voorgaande dagen definitief verwijderd.`
+        );
+      }
+    } catch (err) {
+      console.warn("Dagelijkse middernacht-opschoning uitgesteld door netwerk-/databasefout:", err);
+    } finally {
+      isPurgingDailyDataRef.current = false;
+    }
+  }, [removeLocalPatientsByIds, removeLocalNotificationsByIds]);
+
+  // Trigger cleanup whenever prior-day patients, prior-day Teams logs, or a new day's config state appear
+  useEffect(() => {
+    const todayStr = getBelgianDateString();
+    const hasOldPatients = patients.some(p => !p.arrivalDate || p.arrivalDate < todayStr);
+    const hasOldNotifications = notifications.some(n => {
+      const notifDate = getNotificationBelgianDate(n);
+      return !notifDate || notifDate < todayStr;
+    });
+    const needsFirstSweepOfDay =
+      configLoadedRef.current && systemConfig.lastDailyCleanupDate !== todayStr;
+
+    if (hasOldPatients || hasOldNotifications || needsFirstSweepOfDay) {
+      // Small stagger (300ms-1500ms) avoids simultaneous burst if multiple PCs wake at once
+      const delayMs = hasOldPatients || hasOldNotifications ? 400 : 800 + Math.floor(Math.random() * 1200);
+      const t = setTimeout(() => {
+        checkAndPurgeDailyData();
+      }, delayMs);
+      return () => clearTimeout(t);
+    }
+  }, [patients, notifications, systemConfig.lastDailyCleanupDate, systemConfig.gdprAutoAnonymize, checkAndPurgeDailyData]);
+
+  // Exact Belgian-midnight (00:00 Europe/Brussels) timer + 60s date-rollover heartbeat + wake/online triggers
+  useEffect(() => {
+    let midnightTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNextMidnight = () => {
+      const msUntilMidnight = getMsUntilNextBelgianMidnight();
+      // Add 0-3.5s jitter across clinic PCs so only one PC performs the midnight batch first
+      const jitterMs = Math.floor(Math.random() * 3500);
+      midnightTimeout = setTimeout(() => {
+        checkAndPurgeDailyData(true);
+        scheduleNextMidnight();
+      }, msUntilMidnight + jitterMs);
+    };
+
+    scheduleNextMidnight();
+
+    // Lightweight 60s local clock check (0 Firestore reads unless midnight just passed or old items remain)
+    const minuteInterval = setInterval(() => {
+      const todayStr = getBelgianDateString();
+      if (todayStr !== lastObservedDateRef.current) {
+        checkAndPurgeDailyData(true);
+      } else {
+        checkAndPurgeDailyData(false);
+      }
+    }, 60 * 1000);
+
+    // Trigger immediately when a sleeping PC/tablet wakes up or reconnects in the morning
+    const handleWakeOrFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      const todayStr = getBelgianDateString();
+      if (todayStr !== lastObservedDateRef.current) {
+        checkAndPurgeDailyData(true);
+      } else {
+        checkAndPurgeDailyData(false);
       }
     };
 
-    const timeout = setTimeout(checkAndRunGdpr, 4000);
-    const interval = setInterval(checkAndRunGdpr, 30 * 60 * 1000); // Check every 30 mins
+    window.addEventListener('focus', handleWakeOrFocus);
+    window.addEventListener('online', handleWakeOrFocus);
+    document.addEventListener('visibilitychange', handleWakeOrFocus);
+
     return () => {
-      clearTimeout(timeout);
-      clearInterval(interval);
+      if (midnightTimeout) clearTimeout(midnightTimeout);
+      clearInterval(minuteInterval);
+      window.removeEventListener('focus', handleWakeOrFocus);
+      window.removeEventListener('online', handleWakeOrFocus);
+      document.removeEventListener('visibilitychange', handleWakeOrFocus);
     };
-  }, [systemConfig.gdprAutoAnonymize, systemConfig.gdprRetentionHours, systemConfig.lastGdprRun]);
+  }, [checkAndPurgeDailyData]);
 
   // Automated Weekly Backup of Timesheets & Leave Planning to Google Sheets on Sunday (with catch-up if PC was off)
   useEffect(() => {
@@ -263,15 +511,29 @@ export default function App() {
           let leaveResult: { spreadsheetId: string; spreadsheetUrl: string; timestamp: string } | null = null;
           let leaveCount = 0;
           try {
-            const [leaveStaffSnap, leaveReqSnap] = await Promise.all([
-              getDocs(col('leave_staff')),
-              getDocs(col('leave_requests'))
-            ]);
-            const leaveStaffList: StaffMember[] = [];
-            leaveStaffSnap.forEach(d => leaveStaffList.push(d.data() as StaffMember));
+            let leaveStaffList: StaffMember[] = [];
+            let leaveRequestsList: LeaveRequest[] = [];
+            try {
+              if (await hasBackendApi()) {
+                const res = await fetch('/api/leave/data');
+                if (res.ok) {
+                  const srv = await res.json();
+                  if (srv) {
+                    leaveStaffList = Array.isArray(srv.staff) ? srv.staff : [];
+                    leaveRequestsList = Array.isArray(srv.requests) ? srv.requests : [];
+                  }
+                }
+              }
+            } catch {}
 
-            const leaveRequestsList: LeaveRequest[] = [];
-            leaveReqSnap.forEach(d => leaveRequestsList.push(d.data() as LeaveRequest));
+            if (leaveStaffList.length === 0 && leaveRequestsList.length === 0) {
+              const [leaveStaffSnap, leaveReqSnap] = await Promise.all([
+                getDocs(col('leave_staff')),
+                getDocs(col('leave_requests'))
+              ]);
+              leaveStaffSnap.forEach(d => leaveStaffList.push(d.data() as StaffMember));
+              leaveReqSnap.forEach(d => leaveRequestsList.push(d.data() as LeaveRequest));
+            }
             leaveCount = leaveRequestsList.length;
 
             leaveResult = await backupLeaveToGoogleSheets(
@@ -422,79 +684,67 @@ export default function App() {
     });
   };
 
-  const [currentEnv, setCurrentEnv] = useState<string>(getDetectedEnvironment());
 
-  useEffect(() => {
-    const handleEnvChange = (e: any) => {
-      const newEnv = e.detail?.environment || getDetectedEnvironment();
-      setCurrentEnv(newEnv);
-    };
-    window.addEventListener('hcg_environment_changed', handleEnvChange);
-    return () => window.removeEventListener('hcg_environment_changed', handleEnvChange);
-  }, []);
 
   // Sync Patients
   useEffect(() => {
-    let isMounted = true;
-    const fetchLatestPatients = async () => {
-      try {
-        const snapshot = await getDocs(col('patients'));
-        if (!isMounted) return;
-        const patientList: Patient[] = [];
-        snapshot.forEach((doc) => {
-          patientList.push(doc.data() as Patient);
-        });
-        patientList.sort((a, b) => b.id.localeCompare(a.id));
-        setPatients(patientList);
-      } catch (err) {
-        // Continuous sync handled via onSnapshot
-      }
-    };
-
     const unsubscribe = onSnapshot(col('patients'), (snapshot) => {
       const patientList: Patient[] = [];
-      snapshot.forEach((doc) => {
-        patientList.push(doc.data() as Patient);
+      snapshot.forEach((docSnap) => {
+        patientList.push({ ...(docSnap.data() as Patient), id: docSnap.id });
       });
       // Sort patients descending based on arrivalTime or id so newer show up first
       patientList.sort((a, b) => b.id.localeCompare(a.id));
       setPatients(patientList);
+      try {
+        localStorage.setItem(`derm_patients_store_${currentEnv}`, JSON.stringify(patientList));
+      } catch (e) {
+        // ignore
+      }
     }, (error) => {
+      if (isQuotaExceededError(error)) {
+        setQuotaExceeded(true);
+      }
       handleFirestoreError(error, OperationType.GET, 'patients');
     });
 
-    const handleVisibilityOrOnline = () => {
-      if (document.visibilityState === 'visible') {
-        fetchLatestPatients();
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
-    window.addEventListener('online', handleVisibilityOrOnline);
-
     return () => {
-      isMounted = false;
-      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
-      window.removeEventListener('online', handleVisibilityOrOnline);
       unsubscribe();
     };
   }, [currentEnv]);
 
-  // Sync Timesheets
+  // Full timesheet history on-demand state (conserves Firestore daily read quota by defaulting real-time stream to 400 shifts)
+  const [hasFullTimesheetHistory, setHasFullTimesheetHistory] = useState(false);
+  const [isLoadingFullTimesheetHistory, setIsLoadingFullTimesheetHistory] = useState(false);
+  const hasFullTimesheetHistoryRef = useRef(false);
   useEffect(() => {
-    const unsubscribe = onSnapshot(col('timesheets'), (snapshot) => {
-      const deletedIds = getDeletedTimesheetIds();
+    hasFullTimesheetHistoryRef.current = hasFullTimesheetHistory;
+  }, [hasFullTimesheetHistory]);
+  useEffect(() => {
+    hasFullTimesheetHistoryRef.current = false;
+    setHasFullTimesheetHistory(false);
+  }, [currentEnv]);
+
+  // Sync Timesheets (capped at 400 most recent shifts in real time to protect read quota over time)
+  const lastBatchSyncSigRef = useRef<string>('');
+  useEffect(() => {
+    const timesheetsQuery = query(col('timesheets'), orderBy('clockIn', 'desc'), limit(400));
+    const unsubscribe = onSnapshot(timesheetsQuery, (snapshot) => {
+      const newlyDeletedIds: string[] = [];
       const firestoreTs: Timesheet[] = [];
 
       snapshot.forEach((docSnap) => {
-        const data = docSnap.data() as Timesheet;
+        const data = docSnap.data() as Timesheet & { deleted?: boolean };
         const id = docSnap.id || data.id;
 
-        // If this timesheet was explicitly deleted by the user, purge it from Firestore and ignore it
+        if (data?.deleted === true) {
+          recordDeletedTimesheetId(id);
+          newlyDeletedIds.push(id);
+          return;
+        }
+
+        const deletedIds = getDeletedTimesheetIds();
         if (deletedIds.has(id)) {
-          deleteDoc(docSnap.ref).catch(() => {});
-          deleteDoc(doc(db, 'timesheets', id)).catch(() => {});
-          deleteDoc(doc(db, 'test_timesheets', id)).catch(() => {});
           return;
         }
 
@@ -503,23 +753,195 @@ export default function App() {
         }
       });
 
+      const deletedIds = getDeletedTimesheetIds();
+      newlyDeletedIds.forEach(id => deletedIds.add(id));
+
       // Sort newest clock-ins first
       firestoreTs.sort((a, b) => (b.clockIn || '').localeCompare(a.clockIn || ''));
 
-      // Set authoritative list directly from Firestore
-      setTimesheets(firestoreTs);
+      setTimesheets(prev => {
+        let nextList: Timesheet[];
+        if (hasFullTimesheetHistoryRef.current) {
+          const map = new Map<string, Timesheet>();
+          const oldestSnapClockIn = firestoreTs.length >= 400
+            ? (firestoreTs[firestoreTs.length - 1]?.clockIn || '')
+            : '';
+          prev.forEach(ts => {
+            if (!ts || !ts.id || deletedIds.has(ts.id) || ts.deleted) return;
+            if (oldestSnapClockIn && (ts.clockIn || '') < oldestSnapClockIn) {
+              map.set(ts.id, ts);
+            }
+          });
+          firestoreTs.forEach(ts => {
+            map.set(ts.id, ts);
+          });
+          nextList = Array.from(map.values());
+          nextList.sort((a, b) => (b.clockIn || '').localeCompare(a.clockIn || ''));
+        } else {
+          nextList = firestoreTs;
+        }
 
-      try {
-        localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(firestoreTs));
-        localStorage.setItem('derm_timesheets_store', JSON.stringify(firestoreTs));
-      } catch (e) {
-        // ignore error
+        try {
+          localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(nextList));
+        } catch (e) {
+          // ignore error
+        }
+        return nextList;
+      });
+
+      // Sync batch with server store only if Express backend exists and list actually changed
+      if (firestoreTs.length > 0) {
+        const sig = firestoreTs.slice(0, 50).map(t => `${t.id}:${t.clockIn}:${t.clockOut || ''}`).join('|') + `#${firestoreTs.length}`;
+        if (sig !== lastBatchSyncSigRef.current) {
+          lastBatchSyncSigRef.current = sig;
+          syncServerTimesheetsBatch(firestoreTs).catch(() => {});
+        }
       }
     }, (error) => {
+      if (isQuotaExceededError(error)) {
+        setQuotaExceeded(true);
+      }
       handleFirestoreError(error, OperationType.GET, 'timesheets');
     });
     return () => unsubscribe();
   }, [currentEnv]);
+
+  // On-demand fetch of complete historical timesheet archive (older than the 400-shift live window)
+  const handleLoadFullTimesheetHistory = useCallback(async (): Promise<number> => {
+    setIsLoadingFullTimesheetHistory(true);
+    try {
+      const fullQuery = query(col('timesheets'), orderBy('clockIn', 'desc'));
+      const snapshot = await getDocs(fullQuery);
+      const deletedIds = getDeletedTimesheetIds();
+      const allTs: Timesheet[] = [];
+
+      snapshot.forEach(docSnap => {
+        const data = docSnap.data() as Timesheet & { deleted?: boolean };
+        const id = docSnap.id || data.id;
+        if (data?.deleted === true) {
+          recordDeletedTimesheetId(id);
+          deletedIds.add(id);
+          return;
+        }
+        if (deletedIds.has(id)) return;
+        if (data && data.clockIn) {
+          allTs.push({ ...data, id });
+        }
+      });
+
+      allTs.sort((a, b) => (b.clockIn || '').localeCompare(a.clockIn || ''));
+      hasFullTimesheetHistoryRef.current = true;
+      setHasFullTimesheetHistory(true);
+      setTimesheets(allTs);
+      try {
+        localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(allTs));
+      } catch {}
+      return allTs.length;
+    } catch (err) {
+      console.error('Fout bij laden van volledig tiktijden-historiek:', err);
+      if (isQuotaExceededError(err)) {
+        setQuotaExceeded(true);
+      }
+      throw err;
+    } finally {
+      setIsLoadingFullTimesheetHistory(false);
+    }
+  }, [currentEnv]);
+
+  // Robust cross-device & mobile synchronization via server REST store (/api/timesheets, active only when Express backend is present)
+  const syncServerTimesheetsNow = useCallback(async () => {
+    try {
+      const { timesheets: serverItems, deletedIds: serverDeletedIds } = await fetchServerTimesheetsSyncData();
+      if (serverDeletedIds.length > 0) {
+        serverDeletedIds.forEach(id => {
+          if (id) recordDeletedTimesheetId(id);
+        });
+      }
+
+      const deletedIds = getDeletedTimesheetIds();
+      const serverList: Timesheet[] = serverItems.filter(
+        (ts: any) => ts && ts.id && !ts.deleted && !deletedIds.has(ts.id) && ts.clockIn
+      );
+
+      if (serverList.length === 0 && serverDeletedIds.length === 0) return;
+
+      setTimesheets(prev => {
+        const map = new Map<string, Timesheet>();
+        let changed = false;
+        prev.forEach(ts => {
+          if (ts && ts.id && !deletedIds.has(ts.id) && !ts.deleted) {
+            map.set(ts.id, ts);
+          } else if (ts && ts.id) {
+            changed = true;
+          }
+        });
+        serverList.forEach(srv => {
+          const existing = map.get(srv.id);
+          if (!existing) {
+            map.set(srv.id, srv);
+            changed = true;
+          } else {
+            const srvClockOut = srv.clockOut || null;
+            const extClockOut = existing.clockOut || null;
+            const srvUpdated = (srv as any).updated_at || '';
+            const extUpdated = (existing as any).updated_at || '';
+
+            if (
+              (srvClockOut && !extClockOut) ||
+              (srvUpdated && extUpdated && srvUpdated > extUpdated) ||
+              srv.clockIn !== existing.clockIn ||
+              srv.date !== existing.date ||
+              (srvClockOut !== extClockOut && !!srvClockOut)
+            ) {
+              map.set(srv.id, {
+                ...existing,
+                ...srv,
+                clockOut: srvClockOut ?? extClockOut
+              });
+              changed = true;
+            }
+          }
+        });
+        if (!changed && map.size === prev.length) {
+          return prev;
+        }
+        const merged = Array.from(map.values());
+        merged.sort((a, b) => (b.clockIn || '').localeCompare(a.clockIn || ''));
+        try {
+          localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(merged));
+        } catch {}
+        return merged;
+      });
+    } catch {
+      // server might be unavailable
+    }
+  }, [currentEnv]);
+
+  useEffect(() => {
+    let isMounted = true;
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const handleFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncServerTimesheetsNow();
+      }
+    };
+
+    hasBackendApi().then(available => {
+      if (!isMounted || !available) return;
+      syncServerTimesheetsNow();
+      interval = setInterval(syncServerTimesheetsNow, 5000);
+      window.addEventListener('focus', handleFocus);
+      document.addEventListener('visibilitychange', handleFocus);
+    });
+
+    return () => {
+      isMounted = false;
+      if (interval) clearInterval(interval);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleFocus);
+    };
+  }, [syncServerTimesheetsNow]);
 
   // Sync Doctors
   useEffect(() => {
@@ -535,15 +957,20 @@ export default function App() {
           !isDummyPersonnel(d.id, d.name)
         ) {
           doctorsList.push(d);
-        } else if (isDummyPersonnel(d.id, d.name)) {
-          // Immediately purge dummy doc from Firestore if found
-          deleteDoc(doc.ref).catch(() => {});
         }
       });
       // Keep doctors in order or sort by id
       doctorsList.sort((a, b) => a.id.localeCompare(b.id));
       setDoctors(doctorsList);
+      try {
+        localStorage.setItem(`derm_doctors_store_${currentEnv}`, JSON.stringify(doctorsList));
+      } catch (e) {
+        // ignore
+      }
     }, (error) => {
+      if (isQuotaExceededError(error)) {
+        setQuotaExceeded(true);
+      }
       handleFirestoreError(error, OperationType.GET, 'doctors');
     });
     return () => unsubscribe();
@@ -562,52 +989,88 @@ export default function App() {
           !isDummyPersonnel(s.id, s.name)
         ) {
           staffList.push(s);
-        } else if (isDummyPersonnel(s.id, s.name)) {
-          // Immediately purge dummy doc from Firestore if found
-          deleteDoc(doc.ref).catch(() => {});
         }
       });
       staffList.sort((a, b) => a.id.localeCompare(b.id));
       setStaff(staffList);
+      try {
+        localStorage.setItem(`derm_staff_store_${currentEnv}`, JSON.stringify(staffList));
+      } catch (e) {
+        // ignore
+      }
     }, (error) => {
+      if (isQuotaExceededError(error)) {
+        setQuotaExceeded(true);
+      }
       handleFirestoreError(error, OperationType.GET, 'staff');
     });
     return () => unsubscribe();
   }, [currentEnv]);
 
-  // Automatic Staff Synchronization on initial load between Configuratie & Reset and Verlofplanning
+  // Automatic Staff Synchronization between Configuratie & Reset and Verlofplanning (throttled to max once per 24h per device to save Firestore reads)
   const initialSyncTriggeredRef = useRef(false);
   useEffect(() => {
-    if (!initialSyncTriggeredRef.current && staff.length > 0 && doctors.length > 0) {
-      initialSyncTriggeredRef.current = true;
-      syncStaffBetweenConfigAndLeave(staff, doctors).catch(err => {
-        console.warn("Background initial sync staff warning:", err);
-      });
-    }
-  }, [staff, doctors]);
+    if (initialSyncTriggeredRef.current || staff.length === 0 || doctors.length === 0) return;
+    initialSyncTriggeredRef.current = true;
+
+    try {
+      const syncKey = `hcg_last_staff_sync_${currentEnv}`;
+      const lastSyncMs = Number(localStorage.getItem(syncKey) || '0');
+      if (Date.now() - lastSyncMs < 24 * 60 * 60 * 1000) {
+        return;
+      }
+      localStorage.setItem(syncKey, Date.now().toString());
+    } catch {}
+
+    syncStaffBetweenConfigAndLeave(staff, doctors).catch(err => {
+      console.warn("Background initial sync staff warning:", err);
+    });
+  }, [staff, doctors, currentEnv]);
 
   // Sync Config
   useEffect(() => {
     const unsubscribe = onSnapshot(docRef('config', 'system'), (snapshot) => {
+      configLoadedRef.current = true;
       if (snapshot.exists()) {
-        setSystemConfig(snapshot.data() as SystemConfig);
+        const conf = snapshot.data() as SystemConfig;
+        setSystemConfig(conf);
+        try {
+          localStorage.setItem(`derm_config_store_${currentEnv}`, JSON.stringify(conf));
+        } catch (e) {
+          // ignore
+        }
       }
     }, (error) => {
+      if (isQuotaExceededError(error)) {
+        setQuotaExceeded(true);
+      }
       handleFirestoreError(error, OperationType.GET, 'config/system');
     });
     return () => unsubscribe();
   }, [currentEnv]);
 
-  // Sync Notifications
+  // Sync Notifications (capped at 100 per day; cleared automatically every night at 00:00)
   useEffect(() => {
-    const unsubscribe = onSnapshot(col('notifications'), (snapshot) => {
+    const unsubscribe = onSnapshot(query(col('notifications'), limit(100)), (snapshot) => {
       const notificationsList: TeamsNotification[] = [];
-      snapshot.forEach((doc) => {
-        notificationsList.push(doc.data() as TeamsNotification);
+      snapshot.forEach((docSnap) => {
+        notificationsList.push({ ...(docSnap.data() as TeamsNotification), id: docSnap.id });
       });
-      notificationsList.sort((a, b) => b.id.localeCompare(a.id));
+      notificationsList.sort((a, b) => {
+        const aKey = a.createdAt || a.id;
+        const bKey = b.createdAt || b.id;
+        return bKey.localeCompare(aKey);
+      });
       setNotifications(notificationsList);
+      try {
+        localStorage.setItem(`derm_notifications_store_${currentEnv}`, JSON.stringify(notificationsList));
+      } catch (e) {
+        // ignore
+      }
     }, (error) => {
+      if (isQuotaExceededError(error)) {
+        setQuotaExceeded(true);
+      }
       handleFirestoreError(error, OperationType.GET, 'notifications');
     });
     return () => unsubscribe();
@@ -632,10 +1095,25 @@ export default function App() {
       status: 'Waiting'
     };
 
+    // 1. Immediately update local state and localStorage so the patient appears instantly without delay
+    setPatients(prev => {
+      const updated = [fullPatient, ...prev.filter(p => p.id !== fullPatient.id)];
+      try {
+        localStorage.setItem(`derm_patients_store_${currentEnv}`, JSON.stringify(updated));
+      } catch (e) {
+        // ignore
+      }
+      return updated;
+    });
+
+    // 2. Persist to Firestore
     try {
       await setDoc(docRef('patients', fullPatient.id), sanitizeForFirestore(fullPatient));
     } catch (err) {
       console.error("Error adding patient to firestore:", err);
+      if (isQuotaExceededError(err)) {
+        setQuotaExceeded(true);
+      }
     }
   };
 
@@ -643,10 +1121,13 @@ export default function App() {
   const handleTeamsNotify = async (messageText: string, target?: string, payload?: any): Promise<boolean> => {
     const now = new Date();
     const timeStr = formatBelgianTimeHMS(now);
-    
+    const dateStr = getBelgianDateString(now);
+
     const newLogItem: TeamsNotification = {
       id: `notif-${Date.now()}`,
       timestamp: timeStr,
+      date: dateStr,
+      createdAt: now.toISOString(),
       targetDoctor: target,
       sender: payload?.sender || 'Kiosk Balie',
       category: payload?.category || (payload?.type === 'Chatbericht' ? 'chat' : 'aanmelding'),
@@ -654,6 +1135,17 @@ export default function App() {
       messagePreview: messageText,
       status: 'Simulated'
     };
+
+    // Optimistically update notifications in state
+    setNotifications(prev => {
+      const updated = [newLogItem, ...prev.filter(n => n.id !== newLogItem.id)];
+      try {
+        localStorage.setItem(`derm_notifications_store_${currentEnv}`, JSON.stringify(updated));
+      } catch (e) {
+        // ignore
+      }
+      return updated;
+    });
 
     let targetWebhookUrl = systemConfig.teamsWebhookUrl;
 
@@ -668,25 +1160,63 @@ export default function App() {
 
     if (targetWebhookUrl && targetWebhookUrl.startsWith('http')) {
       try {
-        const response = await fetch('/api/teams-notify', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            webhookUrl: targetWebhookUrl,
+        if (await hasBackendApi()) {
+          const response = await fetch('/api/teams-notify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              webhookUrl: targetWebhookUrl,
+              messageText,
+              title: payload?.title || (payload?.type === 'Chatbericht' ? "Huidcentrum Gent - Balie Teams Chat" : "Huidcentrum Gent - Kiosk Aanmelding"),
+              payload
+            })
+          });
+
+          if (response.ok) {
+            newLogItem.status = 'Success';
+            isSuccess = true;
+          } else {
+            newLogItem.status = 'Failed';
+            console.error("Teams proxy dispatch returned error status");
+          }
+        } else {
+          // Static hosting (GitHub Pages): dispatch directly to Power Automate / Teams webhook
+          const directPayload = {
             messageText,
             title: payload?.title || (payload?.type === 'Chatbericht' ? "Huidcentrum Gent - Balie Teams Chat" : "Huidcentrum Gent - Kiosk Aanmelding"),
-            payload
-          })
-        });
-        
-        if (response.ok) {
-          newLogItem.status = 'Success';
-          isSuccess = true;
-        } else {
-          newLogItem.status = 'Failed';
-          console.error("Teams proxy dispatch returned error status");
+            naam: payload?.Naam || payload?.naam || "Onbekend",
+            dokter: payload?.Dokter || payload?.dokter || "Geen specifieke arts",
+            type: payload?.Type || payload?.type || "Aanmelding",
+            tijdstip: payload?.Tijdstip || payload?.tijdstip || "-",
+            geboortedatum: payload?.Geboortedatum || payload?.birthDate || "-",
+            nationalRegistryNum: payload?.["Rijksregisternummer"] || payload?.nationalRegistryNum || "-",
+            reason: payload?.["Inlichting / Levering"] || payload?.reason || "-",
+            rawPayload: payload || {},
+            "@type": "MessageCard",
+            "@context": "http://schema.org/extensions",
+            text: messageText
+          };
+          try {
+            const directRes = await fetch(targetWebhookUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(directPayload)
+            });
+            newLogItem.status = directRes.ok ? 'Success' : 'Failed';
+            isSuccess = directRes.ok;
+          } catch {
+            // Browser CORS blocks reading response headers/status on Power Automate; fire opaque POST
+            await fetch(targetWebhookUrl, {
+              method: 'POST',
+              mode: 'no-cors',
+              headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+              body: JSON.stringify(directPayload)
+            });
+            newLogItem.status = 'Success';
+            isSuccess = true;
+          }
         }
       } catch (err) {
         newLogItem.status = 'Failed';
@@ -701,6 +1231,9 @@ export default function App() {
       await setDoc(docRef('notifications', newLogItem.id), sanitizeForFirestore(newLogItem));
     } catch (err) {
       console.error("Error adding notification to firestore:", err);
+      if (isQuotaExceededError(err)) {
+        setQuotaExceeded(true);
+      }
     }
 
     return isSuccess;
@@ -709,19 +1242,41 @@ export default function App() {
   // Consistent system configuration updates (sync with Firestore and local State)
   const handleUpdateConfig = async (conf: Partial<SystemConfig>) => {
     try {
-      setSystemConfig(prev => ({ ...prev, ...conf }));
-      await updateDoc(docRef('config', 'system'), conf);
+      setSystemConfig(prev => {
+        const next = { ...prev, ...conf };
+        try {
+          localStorage.setItem(`derm_config_store_${currentEnv}`, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+      await setDoc(docRef('config', 'system'), sanitizeForFirestore(conf), { merge: true });
     } catch (err) {
       console.error("Error updating system config in firestore:", err);
+      if (isQuotaExceededError(err)) {
+        setQuotaExceeded(true);
+      }
     }
   };
 
   // Patient manual status transition from table
   const handleUpdatePatientStatus = async (patientId: string, newStatus: Patient['status']) => {
+    setPatients(prev => {
+      const updated = prev.map(p => p.id === patientId ? { ...p, status: newStatus } : p);
+      try {
+        localStorage.setItem(`derm_patients_store_${currentEnv}`, JSON.stringify(updated));
+      } catch (e) {
+        // ignore
+      }
+      return updated;
+    });
+
     try {
       await updateDoc(docRef('patients', patientId), { status: newStatus });
     } catch (err) {
       console.error("Error updating patient status in firestore:", err);
+      if (isQuotaExceededError(err)) {
+        setQuotaExceeded(true);
+      }
     }
   };
 
@@ -734,28 +1289,21 @@ export default function App() {
   }) => {
     try {
       if (options.clearPatients) {
-        const batch = writeBatch(db);
-        patients.forEach(p => {
-          if (p.status !== 'Archived') {
-            batch.update(docRef('patients', p.id), { status: 'Archived' });
-          }
+        const activePatients = patients.filter(p => p.status !== 'Archived');
+        await commitBatchedOps(activePatients, (batch, p) => {
+          batch.update(docRef('patients', p.id), { status: 'Archived' });
         });
-        await batch.commit();
       }
 
-      const drBatch = writeBatch(db);
-      doctors.forEach(dr => {
-        const newRoom = options.reassignRooms[dr.id];
-        if (newRoom) {
-          drBatch.update(docRef('doctors', dr.id), { waitingRoom: newRoom });
-        }
+      const docsToUpdate = doctors.filter(dr => !!options.reassignRooms[dr.id]);
+      await commitBatchedOps(docsToUpdate, (batch, dr) => {
+        batch.update(docRef('doctors', dr.id), { waitingRoom: options.reassignRooms[dr.id] });
       });
-      await drBatch.commit();
 
-      await updateDoc(docRef('config', 'system'), {
+      await setDoc(docRef('config', 'system'), {
         currentDagdeel: options.nextPeriod,
         activeStaffId: options.supportStaffId
-      });
+      }, { merge: true });
     } catch (err) {
       console.error("Error resetting dagdeel in firestore:", err);
     }
@@ -763,11 +1311,15 @@ export default function App() {
 
   const handleClearNotifications = async () => {
     try {
-      const batch = writeBatch(db);
-      notifications.forEach(n => {
-        batch.delete(docRef('notifications', n.id));
-      });
-      await batch.commit();
+      setNotifications([]);
+      try {
+        localStorage.setItem(`derm_notifications_store_${currentEnv}`, JSON.stringify([]));
+      } catch {}
+      // Fetch all documents in active environment so logs beyond the listener cap are also removed
+      const snap = await getDocs(col('notifications'));
+      if (!snap.empty) {
+        await commitBatchedDeletes(snap.docs.map(d => d.ref));
+      }
     } catch (err) {
       console.error("Error clearing notifications in firestore:", err);
     }
@@ -781,11 +1333,9 @@ export default function App() {
         await deleteDoc(docRef('leave_staff', dr.id)).catch(() => {});
         await deleteDoc(docRef('leave_staff', `staff-${dr.id}`)).catch(() => {});
       }
-      const batch = writeBatch(db);
-      updatedDoctors.forEach(dr => {
-        batch.set(docRef('doctors', dr.id), dr);
+      await commitBatchedOps(updatedDoctors, (batch, dr) => {
+        batch.set(docRef('doctors', dr.id), sanitizeForFirestore(dr));
       });
-      await batch.commit();
 
       // Automatically sync with Verlofplanning
       syncStaffBetweenConfigAndLeave(staff, updatedDoctors).catch(err => {
@@ -803,11 +1353,9 @@ export default function App() {
         await deleteDoc(docRef('staff', st.id)).catch(() => {});
         await deleteDoc(docRef('leave_staff', st.id)).catch(() => {});
       }
-      const batch = writeBatch(db);
-      updatedStaff.forEach(st => {
-        batch.set(docRef('staff', st.id), st);
+      await commitBatchedOps(updatedStaff, (batch, st) => {
+        batch.set(docRef('staff', st.id), sanitizeForFirestore(st));
       });
-      await batch.commit();
 
       // Automatically sync with Verlofplanning
       syncStaffBetweenConfigAndLeave(updatedStaff, doctors).catch(err => {
@@ -819,26 +1367,31 @@ export default function App() {
   };
 
   const handleUpdateTimesheet = async (timesheet: Timesheet) => {
-    // 0. If this timesheet was previously marked deleted, unmark it
+    // 0. If this timesheet was previously marked deleted, unmark it and clear deleted flags
     unmarkDeletedTimesheetId(timesheet.id);
+    const cleanTs: Timesheet = { ...timesheet, deleted: false };
+    delete cleanTs.deletedAt;
 
     // 1. Instantly update local state and localStorage
     setTimesheets(prev => {
-      const next = prev.filter(t => t.id !== timesheet.id);
-      next.push(timesheet);
+      const next = prev.filter(t => t.id !== cleanTs.id);
+      next.push(cleanTs);
       next.sort((a, b) => (b.clockIn || '').localeCompare(a.clockIn || ''));
       try {
         localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(next));
-        localStorage.setItem('derm_timesheets_store', JSON.stringify(next));
       } catch (e) {
         // ignore error
       }
       return next;
     });
 
-    // 2. Persist to Firestore database
+    // 2. Direct server REST store persistence (instant cross-client sync when backend exists)
+    postServerTimesheet(cleanTs).catch(() => {});
+
+    // 3. Persist strictly to the active environment's Firestore timesheets collection (never cross-env)
     try {
-      await setDoc(docRef('timesheets', timesheet.id), sanitizeForFirestore(timesheet));
+      const sanitized = sanitizeForFirestore(cleanTs);
+      await setDoc(docRef('timesheets', cleanTs.id), sanitized);
     } catch (err) {
       console.error("Error updating timesheet in firestore:", err);
     }
@@ -853,49 +1406,56 @@ export default function App() {
       const next = prev.filter(t => t.id !== id);
       try {
         localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(next));
-        localStorage.setItem('derm_timesheets_store', JSON.stringify(next));
       } catch (e) {
         // ignore error
       }
       return next;
     });
 
-    // 3. Delete permanently from Firestore database across active, prod and test collections
+    // 3. Delete from server store immediately (records server tombstone if backend exists)
+    deleteServerTimesheet(id).catch(() => {});
+
+    // 4. Soft-delete strictly in the active environment's timesheets collection so other PCs receive the deletion via onSnapshot
     try {
-      await Promise.allSettled([
-        deleteDoc(docRef('timesheets', id)),
-        deleteDoc(doc(db, 'timesheets', id)),
-        deleteDoc(doc(db, 'test_timesheets', id))
-      ]);
+      const deletedAt = new Date().toISOString();
+      const tombstonePayload = { id, deleted: true, deletedAt };
+      await setDoc(docRef('timesheets', id), tombstonePayload, { merge: true });
     } catch (err) {
-      console.error("Error deleting timesheet in firestore:", err);
+      console.error("Error soft-deleting timesheet in firestore:", err);
     }
   };
 
   const handleRestoreTimesheets = async (restoredList: Timesheet[]): Promise<void> => {
+    const normalizedList: Timesheet[] = restoredList.map(ts => {
+      const clean: Timesheet = { ...ts, deleted: false };
+      delete clean.deletedAt;
+      return clean;
+    });
+
     // 1. Clear tombstones for restored IDs
-    restoredList.forEach(ts => unmarkDeletedTimesheetId(ts.id));
+    normalizedList.forEach(ts => unmarkDeletedTimesheetId(ts.id));
 
     // 2. Update state & localStorage
-    setTimesheets(restoredList);
+    setTimesheets(normalizedList);
     try {
-      localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(restoredList));
-      localStorage.setItem('derm_timesheets_store', JSON.stringify(restoredList));
+      localStorage.setItem(`derm_timesheets_store_${currentEnv}`, JSON.stringify(normalizedList));
     } catch (e) {
       // ignore
     }
 
-    // 3. Overwrite in Firestore
+    // 3. Sync restored batch to server store (if backend exists)
+    syncServerTimesheetsBatch(normalizedList).catch(() => {});
+
+    // 4. Overwrite strictly in the active environment's timesheets collection in safe chunks <= 400
     try {
-      const batch = writeBatch(db);
-      const existingSnap = await getDocs(col('timesheets'));
-      existingSnap.forEach(d => {
-        batch.delete(docRef('timesheets', d.id));
+      const snap = await getDocs(col('timesheets'));
+      const deleteRefs: DocumentReference[] = snap.docs.map(d => d.ref);
+      await commitBatchedDeletes(deleteRefs);
+
+      const writeItems: Timesheet[] = normalizedList.map(ts => sanitizeForFirestore(ts));
+      await commitBatchedOps(writeItems, (batch, item) => {
+        batch.set(docRef('timesheets', item.id), item);
       });
-      restoredList.forEach(ts => {
-        batch.set(docRef('timesheets', ts.id), sanitizeForFirestore(ts));
-      });
-      await batch.commit();
     } catch (err) {
       console.error("Error restoring timesheets to Firestore:", err);
       throw err;
@@ -903,45 +1463,34 @@ export default function App() {
   };
 
   const handleResetEntireData = async () => {
-    if (confirm("🚨 Dit zal alle opgeslagen cliënten en instellingen volledig terugzetten naar de fabrieksinstellingen. Doorgaan?")) {
-      try {
-        const batch = writeBatch(db);
-        patients.forEach(p => {
-          batch.delete(docRef('patients', p.id));
-        });
-        doctors.forEach(d => {
-          batch.delete(docRef('doctors', d.id));
-        });
-        staff.forEach(s => {
-          batch.delete(docRef('staff', s.id));
-        });
-        notifications.forEach(n => {
-          batch.delete(docRef('notifications', n.id));
-        });
-        await batch.commit();
+    try {
+      const refsToDelete: DocumentReference[] = [
+        ...patients.map(p => docRef('patients', p.id)),
+        ...doctors.map(d => docRef('doctors', d.id)),
+        ...staff.map(s => docRef('staff', s.id)),
+        ...notifications.map(n => docRef('notifications', n.id))
+      ];
+      await commitBatchedDeletes(refsToDelete);
 
-        await setDoc(docRef('config', 'system'), {
-          currentDagdeel: 'ochtend',
-          activeStaffId: 'staff-karina',
-          teamsWebhookUrl: ''
-        });
+      await setDoc(docRef('config', 'system'), {
+        currentDagdeel: 'ochtend',
+        activeStaffId: 'staff-karina',
+        teamsWebhookUrl: ''
+      });
 
-        await initializeDatabaseIfEmpty();
-        alert("🔄 Systeem hersteld!");
-      } catch (err) {
-        console.error("Error resetting database:", err);
-      }
+      await initializeDatabaseIfEmpty();
+    } catch (err) {
+      console.error("Error resetting database:", err);
     }
   };
 
   const checkIsLate = (enteredTime: string): boolean => {
     if (!enteredTime) return false;
-    const now = new Date();
     const [entHours, entMins] = enteredTime.split(':').map(Number);
     if (isNaN(entHours) || isNaN(entMins)) return false;
-    
-    // Set a clear comparison: compare hour and minute of today only!
-    const currentMinutesSinceMidnight = now.getHours() * 60 + now.getMinutes();
+
+    // Compare Belgian hour and minute of today only (consistent across all devices/timezones)
+    const currentMinutesSinceMidnight = getBelgianMinutesSinceMidnight();
     const enteredMinutesSinceMidnight = entHours * 60 + entMins;
 
     // A patient is only humanly/clinically late if they arrive MORE THAN 5 minutes after their appointment time.
@@ -952,6 +1501,7 @@ export default function App() {
 
   // Simulated rapid checkin assistant for easy demoing
   const handleAddRandomSimulatedPatient = () => {
+    if (doctors.length === 0) return;
     const firstNames = ['Matthias', 'Charlotte', 'Lina', 'Daan', 'Fatima', 'Yusuf', 'Jean-Pierre'];
     const lastNames = ['Claes', 'Vermeersch', 'Dewilde', 'El Amrani', 'Dumoulin', 'Kose', 'Stynen'];
     const randomFirst = firstNames[Math.floor(Math.random() * firstNames.length)];
@@ -996,6 +1546,29 @@ export default function App() {
   return (
     <div className="min-h-screen font-sans flex flex-col selection:bg-[#0071E3] selection:text-white relative bg-[#f7f9fc] text-slate-800" id="applet-root">
       
+      {/* FIRESTORE QUOTA EXCEEDED RESILIENT NOTIFICATION BANNER */}
+      {quotaExceeded && (
+        <div className="bg-amber-600 text-white px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs shadow-md z-50">
+          <div className="flex items-center gap-2">
+            <span className="text-base shrink-0">⚠️</span>
+            <div>
+              <p className="font-bold">Firestore Dagelijks Quota Bereikt (Free Tier limiet)</p>
+              <p className="text-amber-100">
+                Het gratis dagquotum van Firebase Firestore is voor vandaag bereikt. De app toont momenteel de lokaal gecachete gegevens. Het quotum wordt vannacht automatisch gereset.
+              </p>
+            </div>
+          </div>
+          <a
+            href="https://console.firebase.google.com/project/gen-lang-client-0338487005/firestore/databases/ai-studio-hcgkioskwerkendg-9d3a8632-5d90-4817-8122-31e8f0a62f97/data?openUpgradeDialog=true"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-3.5 py-1.5 rounded-lg bg-white text-amber-900 font-bold hover:bg-amber-50 transition shrink-0 whitespace-nowrap shadow-sm text-center"
+          >
+            Upgrade Quota in Firebase Console →
+          </a>
+        </div>
+      )}
+
       {/* CORE WORKSPACE CONTENT PANEL - FULL SCREEN EDGE-TO-EDGE */}
       <main className="relative z-10 flex-1 w-full flex flex-col justify-stretch p-0 m-0 max-w-none h-full min-h-screen">
         
@@ -1038,10 +1611,18 @@ export default function App() {
                   onUpdateTimesheet={handleUpdateTimesheet}
                   onDeleteTimesheet={handleDeleteTimesheet}
                   onLockAdmin={handleLockAdmin}
-                  onRunGdprAnonymize={() => executeGdprAnonymization(systemConfig.gdprRetentionHours || 24)}
+                  onRunGdprAnonymize={() =>
+                    executeDailyMidnightCleanup({
+                      onLocalPatientsDelete: removeLocalPatientsByIds,
+                      onLocalNotificationsDelete: removeLocalNotificationsByIds
+                    })
+                  }
                   onTeamsNotify={handleTeamsNotify}
                   onSwitchView={(v) => handleRequestViewChange(v)}
                   onRestoreTimesheets={handleRestoreTimesheets}
+                  hasFullTimesheetHistory={hasFullTimesheetHistory}
+                  isLoadingFullTimesheetHistory={isLoadingFullTimesheetHistory}
+                  onLoadFullTimesheetHistory={handleLoadFullTimesheetHistory}
                 />
               </div>
             </div>
@@ -1086,10 +1667,18 @@ export default function App() {
               onUpdateTimesheet={handleUpdateTimesheet}
               onDeleteTimesheet={handleDeleteTimesheet}
               onLockAdmin={handleLockAdmin}
-              onRunGdprAnonymize={() => executeGdprAnonymization(systemConfig.gdprRetentionHours || 24)}
+              onRunGdprAnonymize={() =>
+                executeDailyMidnightCleanup({
+                  onLocalPatientsDelete: removeLocalPatientsByIds,
+                  onLocalNotificationsDelete: removeLocalNotificationsByIds
+                })
+              }
               onTeamsNotify={handleTeamsNotify}
               onSwitchView={(v) => handleRequestViewChange(v)}
               onRestoreTimesheets={handleRestoreTimesheets}
+              hasFullTimesheetHistory={hasFullTimesheetHistory}
+              isLoadingFullTimesheetHistory={isLoadingFullTimesheetHistory}
+              onLoadFullTimesheetHistory={handleLoadFullTimesheetHistory}
               onSyncStaff={async () => {
                 await syncStaffBetweenConfigAndLeave(staff, doctors);
               }}
@@ -1106,6 +1695,7 @@ export default function App() {
               systemConfig={systemConfig}
               onUpdateTimesheet={handleUpdateTimesheet}
               onDeleteTimesheet={handleDeleteTimesheet}
+              onSyncNow={syncServerTimesheetsNow}
               onOpenAdmin={() => handleRequestViewChange('admin')}
               onOpenAdminWithPin={handleOpenAdminWithPin}
               onSwitchView={(v) => handleRequestViewChange(v)}

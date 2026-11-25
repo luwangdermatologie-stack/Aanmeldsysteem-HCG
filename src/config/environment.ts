@@ -18,9 +18,15 @@ export function getDetectedEnvironment(): AppEnvironment {
       const searchParams = new URLSearchParams(window.location.search);
       const envParam = searchParams.get('env');
       if (envParam === 'production' || envParam === 'prod') {
+        try {
+          localStorage.setItem(STORAGE_KEY_ENV_OVERRIDE, 'production');
+        } catch {}
         return 'production';
       }
       if (envParam === 'test' || envParam === 'dev') {
+        try {
+          localStorage.setItem(STORAGE_KEY_ENV_OVERRIDE, 'test');
+        } catch {}
         return 'test';
       }
     } catch {

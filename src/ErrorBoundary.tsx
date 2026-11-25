@@ -62,24 +62,41 @@ class ErrorBoundary extends Component<Props, State> {
           }}>
             {this.state.error?.stack}
           </pre>
-          <button 
-            onClick={() => {
-              localStorage.clear();
-              window.location.reload();
-            }}
-            style={{
-              marginTop: "20px",
-              padding: "10px 20px",
-              backgroundColor: "#d00000",
-              color: "white",
-              border: "none",
-              borderRadius: "5px",
-              cursor: "pointer",
-              fontWeight: "bold"
-            }}
-          >
-            Reset Applicatie & Herlaad
-          </button>
+          <div style={{ marginTop: "20px", display: "flex", gap: "10px" }}>
+            <button 
+              onClick={() => window.location.reload()}
+              style={{
+                padding: "10px 20px",
+                backgroundColor: "#0071E3",
+                color: "white",
+                border: "none",
+                borderRadius: "8px",
+                cursor: "pointer",
+                fontWeight: "bold"
+              }}
+            >
+              Opnieuw proberen
+            </button>
+            <button 
+              onClick={() => {
+                try {
+                  localStorage.clear();
+                } catch {}
+                window.location.reload();
+              }}
+              style={{
+                padding: "10px 20px",
+                backgroundColor: "#64748b",
+                color: "white",
+                border: "none",
+                borderRadius: "8px",
+                cursor: "pointer",
+                fontWeight: "bold"
+              }}
+            >
+              Cache Wissen & Herladen
+            </button>
+          </div>
         </div>
       );
     }

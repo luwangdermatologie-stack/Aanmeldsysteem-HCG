@@ -16,6 +16,7 @@ import {
 import { backupLeaveToGoogleSheets } from '../services/leaveSheetsBackup';
 import { col } from '../firebase';
 import { getDocs } from 'firebase/firestore';
+import { hasBackendApi } from '../services/apiCapability';
 import {
   FileSpreadsheet,
   ExternalLink,
@@ -165,15 +166,29 @@ export default function GoogleSheetsBackupSection({
       let leaveResult: { spreadsheetId: string; spreadsheetUrl: string; timestamp: string } | null = null;
       let leaveCount = 0;
       try {
-        const [leaveStaffSnap, leaveReqSnap] = await Promise.all([
-          getDocs(col('leave_staff')),
-          getDocs(col('leave_requests'))
-        ]);
-        const leaveStaffList: StaffMember[] = [];
-        leaveStaffSnap.forEach(d => leaveStaffList.push(d.data() as StaffMember));
+        let leaveStaffList: StaffMember[] = [];
+        let leaveRequestsList: LeaveRequest[] = [];
+        try {
+          if (await hasBackendApi()) {
+            const res = await fetch('/api/leave/data');
+            if (res.ok) {
+              const srv = await res.json();
+              if (srv) {
+                leaveStaffList = Array.isArray(srv.staff) ? srv.staff : [];
+                leaveRequestsList = Array.isArray(srv.requests) ? srv.requests : [];
+              }
+            }
+          }
+        } catch {}
 
-        const leaveRequestsList: LeaveRequest[] = [];
-        leaveReqSnap.forEach(d => leaveRequestsList.push(d.data() as LeaveRequest));
+        if (leaveStaffList.length === 0 && leaveRequestsList.length === 0) {
+          const [leaveStaffSnap, leaveReqSnap] = await Promise.all([
+            getDocs(col('leave_staff')),
+            getDocs(col('leave_requests'))
+          ]);
+          leaveStaffSnap.forEach(d => leaveStaffList.push(d.data() as StaffMember));
+          leaveReqSnap.forEach(d => leaveRequestsList.push(d.data() as LeaveRequest));
+        }
         leaveCount = leaveRequestsList.length;
 
         leaveResult = await backupLeaveToGoogleSheets(

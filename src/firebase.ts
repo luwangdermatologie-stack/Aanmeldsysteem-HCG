@@ -5,17 +5,18 @@
 
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { 
-  getFirestore, 
-  collection, 
-  doc, 
-  setDoc, 
-  getDoc, 
-  getDocs, 
-  onSnapshot, 
-  updateDoc, 
-  deleteDoc, 
-  writeBatch 
+import {
+  getFirestore,
+  collection,
+  doc,
+  setDoc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  updateDoc,
+  deleteDoc,
+  writeBatch,
+  type DocumentReference
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { Patient, Doctor, ActiveStaff, SystemConfig, TeamsNotification, Timesheet, StaffMember, LeaveRequest, GeneralComment, TodoItem } from './types';
@@ -31,6 +32,37 @@ export const db = (firebaseConfig as any).firestoreDatabaseId
   ? getFirestore(app, (firebaseConfig as any).firestoreDatabaseId)
   : getFirestore(app);
 export const auth = getAuth(app);
+
+/**
+ * Safely commits Firestore deletes in chunks <= 400 to never exceed Firestore's 500-write batch limit.
+ */
+export async function commitBatchedDeletes(refs: DocumentReference[]): Promise<void> {
+  if (refs.length === 0) return;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < refs.length; i += CHUNK_SIZE) {
+    const chunk = refs.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    chunk.forEach(ref => batch.delete(ref));
+    await batch.commit();
+  }
+}
+
+/**
+ * Safely executes batched operations in chunks <= 400 to never exceed Firestore's 500-write batch limit.
+ */
+export async function commitBatchedOps<T>(
+  items: T[],
+  applyFn: (batch: ReturnType<typeof writeBatch>, item: T) => void
+): Promise<void> {
+  if (items.length === 0) return;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+    const chunk = items.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    chunk.forEach(item => applyFn(batch, item));
+    await batch.commit();
+  }
+}
 
 /**
  * Returns a Firestore CollectionReference configured for the active environment.
@@ -66,6 +98,13 @@ interface FirestoreErrorInfo {
     email?: string | null;
     emailVerified?: boolean | null;
   }
+}
+
+export function isQuotaExceededError(error: unknown): boolean {
+  if (!error) return false;
+  const msg = error instanceof Error ? error.message : String(error);
+  const code = (error as { code?: string })?.code;
+  return code === 'resource-exhausted' || msg.includes('Quota exceeded') || msg.includes('resource-exhausted');
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
@@ -106,70 +145,26 @@ const DEFAULT_CONFIG: SystemConfig = {
  * Updates never overwrite or add mock personnel.
  */
 export async function initializeDatabaseIfEmpty() {
+  // Prevent running more than once per browser session to conserve Firestore quota
   try {
-    // Clean up any remaining dummy or placeholder records across personnel and leave collections
-    try {
-      const purgeBatch = writeBatch(db);
-      let purgeOps = 0;
-
-      // 1. Doctors
-      const docSnap = await getDocs(col('doctors'));
-      docSnap.forEach(d => {
-        const data = d.data() as Doctor;
-        if (isDummyPersonnel(d.id, data.name)) {
-          purgeBatch.delete(d.ref);
-          purgeOps++;
-        }
-      });
-
-      // 2. Staff
-      const staffSnap = await getDocs(col('staff'));
-      staffSnap.forEach(s => {
-        const data = s.data() as ActiveStaff;
-        if (isDummyPersonnel(s.id, data.name)) {
-          purgeBatch.delete(s.ref);
-          purgeOps++;
-        }
-      });
-
-      // 3. Leave Staff
-      const leaveStaffSnap = await getDocs(col('leave_staff'));
-      leaveStaffSnap.forEach(ls => {
-        const data = ls.data() as StaffMember;
-        if (isDummyPersonnel(ls.id, data.name)) {
-          purgeBatch.delete(ls.ref);
-          purgeOps++;
-        }
-      });
-
-      // 4. Leave Requests: Never purge user leave requests automatically on startup
-
-      if (purgeOps > 0) {
-        await purgeBatch.commit();
-        console.log(`[Firestore Init] Successfully purged ${purgeOps} dummy/corrupt records.`);
-      }
-    } catch (cleanErr) {
-      console.warn('Cleanup dummy records note:', cleanErr);
+    const lastInit = localStorage.getItem('hcg_last_db_init');
+    if (lastInit) {
+      return;
     }
+    localStorage.setItem('hcg_last_db_init', Date.now().toString());
+  } catch (e) {
+    // ignore local storage errors
+  }
 
+  try {
+    // Check if system config exists; only write default config if entirely absent
     const configDoc = await getDoc(docRef('config', 'system'));
     if (!configDoc.exists()) {
-      console.log('Populating system config with new Webhook URL...');
+      console.log('Populating system config with initial configuration...');
       await setDoc(docRef('config', 'system'), DEFAULT_CONFIG);
     }
-
-    // Ensure leave_config db_initialized marker is recorded without overwriting or generating mock leave requests
-    const leaveInitDoc = await getDoc(docRef('leave_config', 'db_initialized'));
-    if (!leaveInitDoc.exists()) {
-      await setDoc(docRef('leave_config', 'db_initialized'), {
-        initialized_at: new Date().toISOString(),
-        version: 3
-      });
-      // Do NOT auto-seed fake leave requests, doctors, or staff.
-      // Personnel and leave data are preserved exactly as entered by the user.
-    }
   } catch (err) {
-    console.error('Error during database initialization:', err);
+    console.warn('Note on database initialization check:', err);
   }
 }
 
@@ -179,29 +174,31 @@ export async function initializeDatabaseIfEmpty() {
  */
 export async function cloneProductionStaffToTest(): Promise<{ doctorsCount: number; staffCount: number }> {
   try {
-    const prodDoctorsSnap = await getDocs(collection(db, 'doctors'));
-    const prodStaffSnap = await getDocs(collection(db, 'staff'));
-    const prodLeaveStaffSnap = await getDocs(collection(db, 'leave_staff'));
+    const [prodDoctorsSnap, prodStaffSnap, prodLeaveStaffSnap] = await Promise.all([
+      getDocs(collection(db, 'doctors')),
+      getDocs(collection(db, 'staff')),
+      getDocs(collection(db, 'leave_staff'))
+    ]);
 
-    const batch = writeBatch(db);
+    const ops: Array<{ ref: DocumentReference; data: any }> = [];
     let doctorsCount = 0;
     let staffCount = 0;
 
     prodDoctorsSnap.forEach(d => {
-      batch.set(doc(db, 'test_doctors', d.id), d.data());
+      ops.push({ ref: doc(db, 'test_doctors', d.id), data: d.data() });
       doctorsCount++;
     });
 
     prodStaffSnap.forEach(s => {
-      batch.set(doc(db, 'test_staff', s.id), s.data());
+      ops.push({ ref: doc(db, 'test_staff', s.id), data: s.data() });
       staffCount++;
     });
 
     prodLeaveStaffSnap.forEach(ls => {
-      batch.set(doc(db, 'test_leave_staff', ls.id), ls.data());
+      ops.push({ ref: doc(db, 'test_leave_staff', ls.id), data: ls.data() });
     });
 
-    await batch.commit();
+    await commitBatchedOps(ops, (batch, op) => batch.set(op.ref, op.data));
     return { doctorsCount, staffCount };
   } catch (err) {
     console.error('Failed to clone production staff to test:', err);
@@ -219,9 +216,8 @@ export async function resetTestDatabase(): Promise<void> {
     for (const c of testCols) {
       const snap = await getDocs(collection(db, c));
       if (!snap.empty) {
-        const batch = writeBatch(db);
-        snap.forEach(d => batch.delete(d.ref));
-        await batch.commit();
+        const refs = snap.docs.map(d => d.ref);
+        await commitBatchedDeletes(refs);
       }
     }
   } catch (err) {

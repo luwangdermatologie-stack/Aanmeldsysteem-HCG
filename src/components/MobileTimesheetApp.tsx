@@ -44,6 +44,12 @@ import {
   formatBelgianFullDate, 
   formatBelgianShortDate 
 } from '../services/belgianTime';
+import {
+  findActiveOpenTimesheet,
+  isMatchingStaff,
+  fetchServerTimesheets
+} from '../services/timesheetSync';
+import { ConfirmModal } from './ConfirmModal';
 
 interface MobileTimesheetAppProps {
   activeStaffList: ActiveStaff[];
@@ -51,6 +57,7 @@ interface MobileTimesheetAppProps {
   systemConfig: SystemConfig;
   onUpdateTimesheet: (timesheet: Timesheet) => Promise<void> | void;
   onDeleteTimesheet?: (id: string) => Promise<void> | void;
+  onSyncNow?: () => Promise<void> | void;
   onOpenAdmin?: () => void;
   onOpenAdminWithPin?: () => void;
   onSwitchView?: (view: 'kiosk' | 'admin' | 'split' | 'tiktijden') => void;
@@ -115,11 +122,12 @@ export default function MobileTimesheetApp({
   systemConfig,
   onUpdateTimesheet,
   onDeleteTimesheet,
+  onSyncNow,
   onOpenAdmin,
   onOpenAdminWithPin,
   onSwitchView
 }: MobileTimesheetAppProps) {
-  // 1. Selected Staff Member persistence
+  // 1. Selected Staff Member persistence (resolves both synchronously and once Firestore loads activeStaffList)
   const [selectedStaffId, setSelectedStaffId] = useState<string>(() => {
     try {
       const urlParams = new URLSearchParams(window.location.search);
@@ -134,9 +142,34 @@ export default function MobileTimesheetApp({
     } catch {
       // fallback
     }
-    // Default to first staff member if available or empty to prompt selection
     return activeStaffList[0]?.id || '';
   });
+
+  // Resolve selectedStaffId automatically once Firestore finishes loading activeStaffList on a fresh device
+  useEffect(() => {
+    if (activeStaffList.length === 0) return;
+    if (selectedStaffId && activeStaffList.some(s => s.id === selectedStaffId)) return;
+
+    try {
+      const urlParams = new URLSearchParams(window.location.search);
+      const staffFromUrl = urlParams.get('staff') || urlParams.get('staffId');
+      if (staffFromUrl) {
+        const match = activeStaffList.find(s => isMatchingStaff(s.id, s.name, staffFromUrl, staffFromUrl));
+        if (match) {
+          setSelectedStaffId(match.id);
+          return;
+        }
+      }
+      const stored = localStorage.getItem('hcg_mobile_staff_id');
+      if (stored && activeStaffList.some(s => s.id === stored)) {
+        setSelectedStaffId(stored);
+        return;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setSelectedStaffId(activeStaffList[0].id);
+  }, [activeStaffList, selectedStaffId]);
 
   // Keep localStorage in sync when selected staff changes
   useEffect(() => {
@@ -186,15 +219,59 @@ export default function MobileTimesheetApp({
   const currentEnv = getDetectedEnvironment();
   const isProd = currentEnv === 'production';
 
-  // Check if selected staff is currently clocked in today
+  // Check if selected staff is currently clocked in (robust matching across desktop and mobile)
   const activeOpenTimesheet = useMemo(() => {
-    if (!selectedStaffId) return null;
-    return timesheets.find(
-      ts => ts.staffId === selectedStaffId && ts.date === todayStr && !ts.clockOut
-    ) || null;
-  }, [timesheets, selectedStaffId, todayStr]);
+    return findActiveOpenTimesheet(timesheets, selectedStaffId, currentStaff?.name);
+  }, [timesheets, selectedStaffId, currentStaff]);
 
   const isClockedIn = !!activeOpenTimesheet;
+
+  // Real-time synchronization state with the desktop platform via server REST store
+  const [lastSyncTime, setLastSyncTime] = useState<Date>(new Date());
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+
+  const triggerSync = async (silent = false) => {
+    if (!silent) setIsSyncing(true);
+    try {
+      if (onSyncNow) {
+        await onSyncNow();
+      } else {
+        const serverItems = await fetchServerTimesheets();
+        if (serverItems.length > 0 && selectedStaffId) {
+          const openServerTs = findActiveOpenTimesheet(serverItems, selectedStaffId, currentStaff?.name);
+          if (openServerTs && (!activeOpenTimesheet || activeOpenTimesheet.id !== openServerTs.id)) {
+            onUpdateTimesheet(openServerTs);
+          } else if (!openServerTs && activeOpenTimesheet) {
+            const closedOnServer = serverItems.find(s => s.id === activeOpenTimesheet.id && s.clockOut);
+            if (closedOnServer) {
+              onUpdateTimesheet(closedOnServer);
+            }
+          }
+        }
+      }
+      setLastSyncTime(new Date());
+      if (!silent) {
+        showToast("✓ Live gesynchroniseerd met computer", "success");
+      }
+    } catch {
+      if (!silent) {
+        showToast("Synchronisatie mislukt. Controleer netwerk.", "error");
+      }
+    } finally {
+      if (!silent) setIsSyncing(false);
+    }
+  };
+
+  // Note: Live cross-device sync is handled centrally in App.tsx via Firestore onSnapshot
+  // (and a single backend sync timer when running with a local server).
+  // Manual sync remains available via the header refresh button (triggerSync).
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning' | 'info';
+    onConfirm: () => void | Promise<void>;
+  } | null>(null);
 
   // Calculate duration of current open shift
   const currentShiftDurationStr = useMemo(() => {
@@ -210,13 +287,23 @@ export default function MobileTimesheetApp({
     return `${hours}u ${mins < 10 ? '0' : ''}${mins}m`;
   }, [activeOpenTimesheet, currentTime]);
 
-  // All timesheets for today for this staff member
+  // All timesheets for today for this staff member (using robust identity matching)
   const todayTimesheets = useMemo(() => {
     if (!selectedStaffId) return [];
+    const targetName = currentStaff?.name || '';
     return timesheets
-      .filter(ts => ts.staffId === selectedStaffId && ts.date === todayStr)
+      .filter(ts => {
+        const matches = isMatchingStaff(ts.staffId, ts.staffName, selectedStaffId, targetName);
+        if (!matches) return false;
+        if (ts.date === todayStr) return true;
+        if (ts.clockIn) {
+          const cinDate = getBelgianDateString(new Date(ts.clockIn));
+          if (cinDate === todayStr) return true;
+        }
+        return false;
+      })
       .sort((a, b) => a.clockIn.localeCompare(b.clockIn));
-  }, [timesheets, selectedStaffId, todayStr]);
+  }, [timesheets, selectedStaffId, currentStaff, todayStr]);
 
   // Total worked time today in minutes & formatted string
   const totalWorkedTodayFormatted = useMemo(() => {
@@ -311,7 +398,9 @@ export default function MobileTimesheetApp({
 
     playMobileSound('in');
     try {
+      // Centralized onUpdateTimesheet in App.tsx handles local state, localStorage, server sync, and Firestore persistence
       await onUpdateTimesheet(newTimesheet);
+      setLastSyncTime(new Date());
       showToast(`✓ Goedemorgen ${currentStaff.name}! Je bent succesvol ingeklokt om ${timeHM}.`, 'success');
     } catch (err) {
       console.error("Error clocking in:", err);
@@ -336,7 +425,9 @@ export default function MobileTimesheetApp({
 
     playMobileSound('out');
     try {
+      // Centralized onUpdateTimesheet in App.tsx handles local state, localStorage, server sync, and Firestore persistence
       await onUpdateTimesheet(updatedTimesheet);
+      setLastSyncTime(new Date());
       showToast(`✓ Prettige dag ${currentStaff.name}! Je bent uitgeklokt om ${timeHM}.`, 'success');
     } catch (err) {
       console.error("Error clocking out:", err);
@@ -369,6 +460,7 @@ export default function MobileTimesheetApp({
     playMobileSound('tap');
     try {
       await onUpdateTimesheet(newTs);
+      setLastSyncTime(new Date());
       setIsManualModalOpen(false);
       showToast("✓ Tiktijd succesvol geregistreerd!", "success");
     } catch (err) {
@@ -420,13 +512,14 @@ export default function MobileTimesheetApp({
     return 'Goedenavond';
   }, [currentTime]);
 
-  // History grouped by date
+  // History grouped by date (using robust identity matching)
   const staffHistory = useMemo(() => {
     if (!selectedStaffId) return [];
+    const targetName = currentStaff?.name || '';
     return timesheets
-      .filter(ts => ts.staffId === selectedStaffId)
+      .filter(ts => isMatchingStaff(ts.staffId, ts.staffName, selectedStaffId, targetName))
       .sort((a, b) => b.clockIn.localeCompare(a.clockIn));
-  }, [timesheets, selectedStaffId]);
+  }, [timesheets, selectedStaffId, currentStaff]);
 
   return (
     <div className="min-h-screen bg-slate-900 text-slate-100 flex flex-col font-sans select-none antialiased">
@@ -452,14 +545,35 @@ export default function MobileTimesheetApp({
                 {isProd ? 'Live GitHub' : 'Test Preview'}
               </span>
             </h1>
-            <p className="text-[11px] text-slate-400 font-medium flex items-center gap-1">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-ping"></span>
-              Live gesynchroniseerd
-            </p>
+            <button
+              onClick={() => {
+                playMobileSound('tap');
+                triggerSync(false);
+              }}
+              disabled={isSyncing}
+              title="Klik om direct opnieuw te synchroniseren met de computer"
+              className="text-[11px] text-slate-400 hover:text-emerald-300 font-medium flex items-center gap-1.5 transition text-left cursor-pointer"
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${isSyncing ? 'bg-amber-400 animate-ping' : 'bg-emerald-400'}`}></span>
+              <span>Sync PC {formatBelgianTimeHMS(lastSyncTime)}</span>
+              <RefreshCw className={`h-3 w-3 ml-0.5 ${isSyncing ? 'animate-spin text-emerald-400' : 'text-slate-500'}`} />
+            </button>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5">
+          {/* Direct Manual Sync Button */}
+          <button
+            onClick={() => {
+              playMobileSound('tap');
+              triggerSync(false);
+            }}
+            disabled={isSyncing}
+            title="Direct synchroniseren met de computer"
+            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-emerald-400 transition cursor-pointer border border-slate-700/60"
+          >
+            <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin text-emerald-400' : ''}`} />
+          </button>
           {/* Share / QR Code Button */}
           <button
             onClick={() => {
@@ -672,10 +786,17 @@ export default function MobileTimesheetApp({
                           {onDeleteTimesheet && (
                             <button
                               onClick={() => {
-                                if (confirm(`Tiktijd (${inHM} - ${outHM}) verwijderen?`)) {
-                                  onDeleteTimesheet(ts.id);
-                                  showToast("Tiktijd verwijderd.", "success");
-                                }
+                                setConfirmDialog({
+                                  title: 'Tiktijd verwijderen?',
+                                  message: `Tiktijd (${inHM} - ${outHM}) definitief verwijderen?`,
+                                  confirmLabel: 'Verwijderen',
+                                  variant: 'danger',
+                                  onConfirm: () => {
+                                    setConfirmDialog(null);
+                                    onDeleteTimesheet(ts.id);
+                                    showToast("Tiktijd verwijderd.", "success");
+                                  }
+                                });
                               }}
                               className="p-1 text-slate-500 hover:text-red-400 rounded transition cursor-pointer"
                               title="Tiktijd verwijderen"
@@ -780,10 +901,17 @@ export default function MobileTimesheetApp({
                         {onDeleteTimesheet && (
                           <button
                             onClick={() => {
-                              if (confirm(`Tiktijd van ${dateDisplay} (${inHM}) definitief verwijderen?`)) {
-                                onDeleteTimesheet(ts.id);
-                                showToast("Tiktijd verwijderd.", "success");
-                              }
+                              setConfirmDialog({
+                                title: 'Tiktijd verwijderen?',
+                                message: `Tiktijd van ${dateDisplay} (${inHM}) definitief verwijderen?`,
+                                confirmLabel: 'Definitief verwijderen',
+                                variant: 'danger',
+                                onConfirm: () => {
+                                  setConfirmDialog(null);
+                                  onDeleteTimesheet(ts.id);
+                                  showToast("Tiktijd verwijderd.", "success");
+                                }
+                              });
                             }}
                             className="p-1.5 text-slate-500 hover:text-red-400 rounded-lg hover:bg-slate-700/60 transition cursor-pointer"
                             title="Tiktijd verwijderen"
@@ -810,9 +938,7 @@ export default function MobileTimesheetApp({
 
             <div className="space-y-2">
               {activeStaffList.map(st => {
-                const openTs = timesheets.find(
-                  ts => ts.staffId === st.id && ts.date === todayStr && !ts.clockOut
-                );
+                const openTs = findActiveOpenTimesheet(timesheets, st.id, st.name);
                 const isWorking = !!openTs;
 
                 return (
@@ -1087,6 +1213,17 @@ export default function MobileTimesheetApp({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={!!confirmDialog}
+        title={confirmDialog?.title || ''}
+        message={confirmDialog?.message || ''}
+        confirmLabel={confirmDialog?.confirmLabel}
+        variant={confirmDialog?.variant}
+        theme="dark"
+        onConfirm={() => { confirmDialog?.onConfirm(); }}
+        onCancel={() => setConfirmDialog(null)}
+      />
 
     </div>
   );

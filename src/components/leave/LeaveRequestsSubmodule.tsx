@@ -20,6 +20,7 @@ import {
   getStaffWeeklyScheduledSlots,
   formatBelgianDate
 } from '../../services/leaveService';
+import { getBelgianDateString } from '../../services/belgianTime';
 import {
   Calendar,
   Clock,
@@ -68,7 +69,7 @@ export const LeaveRequestsSubmodule: React.FC<LeaveRequestsSubmoduleProps> = ({
     initialSelectedStaffId || staffList[0]?.id || ''
   );
   const [leaveDate, setLeaveDate] = useState<string>(
-    initialDate || new Date().toISOString().slice(0, 10)
+    initialDate || getBelgianDateString()
   );
   const [leaveSlot, setLeaveSlot] = useState<LeaveSlot>(initialSlot || 'HELE_DAG');
   const [leaveType, setLeaveType] = useState<LeaveType>('regulier');

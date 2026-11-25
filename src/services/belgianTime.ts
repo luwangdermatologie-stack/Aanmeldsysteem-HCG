@@ -89,6 +89,86 @@ export function getBelgianHour(date: Date = new Date()): number {
   }
 }
 
+export interface BelgianTimeParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  dayOfWeek: number; // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+  dateStr: string;   // YYYY-MM-DD
+}
+
+/**
+ * Returns numeric Belgian local date/time components in Europe/Brussels.
+ * Guarantees consistent hour/minute/weekday calculations regardless of device timezone.
+ */
+export function getBelgianTimeParts(date: Date = new Date()): BelgianTimeParts {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: BELGIAN_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    });
+    const parts = formatter.formatToParts(date);
+    const map: Record<string, string> = {};
+    for (const p of parts) {
+      map[p.type] = p.value;
+    }
+
+    const weekdayMap: Record<string, number> = {
+      Sun: 0,
+      Mon: 1,
+      Tue: 2,
+      Wed: 3,
+      Thu: 4,
+      Fri: 5,
+      Sat: 6
+    };
+
+    const year = parseInt(map.year, 10);
+    const month = parseInt(map.month, 10);
+    const day = parseInt(map.day, 10);
+    const rawHour = parseInt(map.hour, 10);
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = parseInt(map.minute, 10);
+    const dayOfWeek = weekdayMap[map.weekday] ?? date.getDay();
+    const dateStr = `${map.year}-${map.month}-${map.day}`;
+
+    if ([year, month, day, hour, minute].some(n => isNaN(n))) {
+      throw new Error('Invalid Intl parts');
+    }
+
+    return { year, month, day, hour, minute, dayOfWeek, dateStr };
+  } catch {
+    const y = date.getFullYear();
+    const m = date.getMonth() + 1;
+    const d = date.getDate();
+    return {
+      year: y,
+      month: m,
+      day: d,
+      hour: date.getHours(),
+      minute: date.getMinutes(),
+      dayOfWeek: date.getDay(),
+      dateStr: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+    };
+  }
+}
+
+/**
+ * Returns minutes elapsed since midnight in Europe/Brussels (0 - 1439).
+ */
+export function getBelgianMinutesSinceMidnight(date: Date = new Date()): number {
+  const { hour, minute } = getBelgianTimeParts(date);
+  return hour * 60 + minute;
+}
+
 /**
  * Formats a date to full Dutch text in Europe/Brussels.
  * E.g., 'maandag 30 maart 2026'
@@ -170,4 +250,24 @@ export function parseBelgianDateTimeToIso(dateStr: string, timeStr: string): str
   } catch {
     return new Date(`${dateStr}T${timeStr}`).toISOString();
   }
+}
+
+/**
+ * Returns milliseconds until the next 00:00:02 in Europe/Brussels (DST-safe).
+ * Used to trigger automatic midnight cleanup of live patients and Teams logs.
+ */
+export function getMsUntilNextBelgianMidnight(now: Date = new Date()): number {
+  try {
+    const { year, month, day } = getBelgianTimeParts(now);
+    const nextUtcDay = new Date(Date.UTC(year, month - 1, day + 1));
+    const nextDateStr = `${nextUtcDay.getUTCFullYear()}-${String(nextUtcDay.getUTCMonth() + 1).padStart(2, '0')}-${String(nextUtcDay.getUTCDate()).padStart(2, '0')}`;
+    const nextMidnightMs = new Date(parseBelgianDateTimeToIso(nextDateStr, '00:00:02')).getTime();
+    const diff = nextMidnightMs - now.getTime();
+    if (!isNaN(diff) && diff > 1000 && diff <= 26 * 60 * 60 * 1000) {
+      return diff;
+    }
+  } catch {
+    // Fallback below
+  }
+  return 60 * 1000;
 }

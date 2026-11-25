@@ -3,18 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { getDocs, writeBatch, updateDoc, setDoc } from 'firebase/firestore';
-import { db, col, docRef, sanitizeForFirestore, handleFirestoreError, OperationType } from '../firebase';
-import { Patient, SystemConfig } from '../types';
-import { formatBelgianTimeHMS } from './belgianTime';
+import { getDocs, setDoc, type DocumentReference } from 'firebase/firestore';
+import { col, docRef, commitBatchedDeletes, handleFirestoreError, OperationType } from '../firebase';
+import { Patient, TeamsNotification } from '../types';
+import { getBelgianDateString } from './belgianTime';
 
 /**
  * Anonymizes an individual patient's personal identifiers according to GDPR (AVG) guidelines.
- * Retains operational metadata (wait room, appointment time, doctor, status) for clinic analytics.
+ * Retained for backward compatibility.
  */
 export function anonymizePatientData(patient: Patient): Partial<Patient> {
-  const initial = patient.lastName && patient.lastName !== '-' 
-    ? `${patient.lastName.charAt(0).toUpperCase()}***` 
+  const initial = patient.lastName && patient.lastName !== '-'
+    ? `${patient.lastName.charAt(0).toUpperCase()}***`
     : '***';
 
   return {
@@ -30,85 +30,144 @@ export function anonymizePatientData(patient: Patient): Partial<Patient> {
 }
 
 /**
- * Executes GDPR retention scan and anonymizes patient records exceeding the retention threshold.
- * @param retentionHours Hours after arrival before patient records are anonymized (default: 24h)
+ * Resolves the Belgian date (YYYY-MM-DD) of a Teams notification, supporting both
+ * new documents (with `date`/`createdAt`) and legacy documents (timestamp embedded in `id`).
+ * Returns null if no valid date can be inferred (treated as old and eligible for cleanup).
  */
-export async function executeGdprAnonymization(
-  retentionHours: number = 24
-): Promise<{ processed: number; anonymized: number }> {
+export function getNotificationBelgianDate(
+  notif: Partial<TeamsNotification> & { id?: string; createdAt?: string; date?: string }
+): string | null {
+  if (notif.date && /^\d{4}-\d{2}-\d{2}$/.test(notif.date)) {
+    return notif.date;
+  }
+  if (notif.createdAt) {
+    const parsed = new Date(notif.createdAt);
+    if (!isNaN(parsed.getTime())) {
+      return getBelgianDateString(parsed);
+    }
+  }
+  if (notif.id) {
+    const match = notif.id.match(/(\d{13})/);
+    if (match) {
+      const ms = Number(match[1]);
+      if (!isNaN(ms) && ms > 1577836800000) {
+        return getBelgianDateString(new Date(ms));
+      }
+    }
+  }
+  return null;
+}
+
+export interface DailyCleanupResult {
+  processed: number;
+  anonymized: number;
+  deleted: number;
+  deletedPatients: number;
+  deletedNotifications: number;
+}
+
+/**
+ * Executes the daily midnight cleanup strictly in the active environment:
+ * 1. Permanently deletes all patients from previous Belgian calendar days (< todayStr).
+ * 2. Permanently deletes all Teams log entries (notifications) from previous Belgian calendar days (< todayStr).
+ * 3. Stamps config/system.lastDailyCleanupDate ONLY AFTER deletions succeed so partial failures self-heal.
+ */
+export async function executeDailyMidnightCleanup(options?: {
+  onLocalPatientsDelete?: (deletedIds: string[]) => void;
+  onLocalNotificationsDelete?: (deletedIds: string[]) => void;
+}): Promise<DailyCleanupResult> {
   try {
-    const patientsRef = col('patients');
-    const snapshot = await getDocs(patientsRef);
+    const todayStr = getBelgianDateString();
 
-    if (snapshot.empty) {
-      return { processed: 0, anonymized: 0 };
-    }
+    // Fetch authoritative collections in active environment so nothing beyond listener caps is missed
+    const [patientsSnap, notificationsSnap] = await Promise.all([
+      getDocs(col('patients')),
+      getDocs(col('notifications'))
+    ]);
 
-    const now = Date.now();
-    const cutoffMs = now - (retentionHours * 60 * 60 * 1000);
-    const batch = writeBatch(db);
-    let anonymizedCount = 0;
-    let processedCount = 0;
+    const patientDeleteRefs: DocumentReference[] = [];
+    const deletedPatientIds: string[] = [];
 
-    snapshot.forEach((docSnap) => {
-      processedCount++;
-      const patient = docSnap.data() as Patient;
-
-      // Skip already anonymized records
-      if (patient.isAnonymized) {
-        return;
-      }
-
-      // Determine arrival timestamp
-      let arrivalTimestamp = 0;
-      if (patient.arrivalDate && patient.arrivalTime) {
-        const parsed = Date.parse(`${patient.arrivalDate}T${patient.arrivalTime}`);
-        if (!isNaN(parsed)) {
-          arrivalTimestamp = parsed;
-        }
-      }
-
-      // Fallback: If date parsing failed or arrivalDate is today, check if older than retentionHours
-      if (!arrivalTimestamp && patient.arrivalDate) {
-        const parsed = Date.parse(patient.arrivalDate);
-        if (!isNaN(parsed)) {
-          arrivalTimestamp = parsed;
-        }
-      }
-
-      // If timestamp exceeds the retention period cutoff
-      if (arrivalTimestamp && arrivalTimestamp < cutoffMs) {
-        const maskedFields = anonymizePatientData(patient);
-        batch.update(docSnap.ref, sanitizeForFirestore(maskedFields));
-        anonymizedCount++;
+    patientsSnap.forEach(docSnap => {
+      const data = docSnap.data() as Partial<Patient>;
+      const arrivalDate = data?.arrivalDate;
+      if (!arrivalDate || arrivalDate < todayStr) {
+        patientDeleteRefs.push(docSnap.ref);
+        deletedPatientIds.push(docSnap.id);
       }
     });
 
-    if (anonymizedCount > 0) {
-      await batch.commit();
+    const notificationDeleteRefs: DocumentReference[] = [];
+    const deletedNotificationIds: string[] = [];
 
-      // Record audit entry in notifications collection
-      const notifId = `gdpr-${Date.now()}`;
-      const auditEntry = {
-        id: notifId,
-        timestamp: formatBelgianTimeHMS(new Date()),
-        targetDoctor: 'GDPR / Functionaris Gegevensbescherming',
-        message: `🛡️ **GDPR Gegevensretentie Uitgevoerd**: ${anonymizedCount} patiëntendossier(s) zijn succesvol geanonimiseerd conform de bewaartermijn van ${retentionHours} uur.`,
-        isRead: false
-      };
-
-      await setDoc(docRef('notifications', notifId), sanitizeForFirestore(auditEntry));
-    }
-
-    // Update lastGdprRun timestamp in config
-    const configDoc = docRef('config', 'system');
-    await updateDoc(configDoc, {
-      lastGdprRun: new Date().toISOString()
+    notificationsSnap.forEach(docSnap => {
+      const data = docSnap.data() as Partial<TeamsNotification>;
+      const notifDate = getNotificationBelgianDate({ ...data, id: docSnap.id });
+      if (!notifDate || notifDate < todayStr) {
+        notificationDeleteRefs.push(docSnap.ref);
+        deletedNotificationIds.push(docSnap.id);
+      }
     });
 
-    return { processed: processedCount, anonymized: anonymizedCount };
+    const allDeleteRefs = [...patientDeleteRefs, ...notificationDeleteRefs];
+    if (allDeleteRefs.length > 0) {
+      await commitBatchedDeletes(allDeleteRefs);
+    }
+
+    // Stamp centralized cleanup date AFTER deletions succeed
+    try {
+      await setDoc(
+        docRef('config', 'system'),
+        {
+          lastGdprRun: new Date().toISOString(),
+          lastDailyCleanupDate: todayStr
+        },
+        { merge: true }
+      );
+    } catch {}
+
+    // Notify caller to update local React state & localStorage immediately
+    if (options?.onLocalPatientsDelete && deletedPatientIds.length > 0) {
+      options.onLocalPatientsDelete(deletedPatientIds);
+    }
+    if (options?.onLocalNotificationsDelete && deletedNotificationIds.length > 0) {
+      options.onLocalNotificationsDelete(deletedNotificationIds);
+    }
+
+    return {
+      processed: patientsSnap.size + notificationsSnap.size,
+      anonymized: deletedPatientIds.length,
+      deleted: deletedPatientIds.length,
+      deletedPatients: deletedPatientIds.length,
+      deletedNotifications: deletedNotificationIds.length
+    };
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, 'patients');
+    handleFirestoreError(error, OperationType.DELETE, 'patients/notifications');
     throw error;
   }
+}
+
+/**
+ * Backward-compatibility wrapper that cleans both old patients and old Teams logs.
+ */
+export async function executeDailyPatientCleanup(
+  _patientsList?: Patient[],
+  onLocalDelete?: (deletedIds: string[]) => void,
+  onLocalNotificationsDelete?: (deletedIds: string[]) => void
+): Promise<DailyCleanupResult> {
+  return executeDailyMidnightCleanup({
+    onLocalPatientsDelete: onLocalDelete,
+    onLocalNotificationsDelete
+  });
+}
+
+/**
+ * Backward-compatibility wrapper for existing callers.
+ */
+export async function executeGdprAnonymization(
+  _retentionHours: number = 24,
+  patientsList?: Patient[],
+  onLocalDelete?: (deletedIds: string[]) => void
+): Promise<DailyCleanupResult> {
+  return executeDailyPatientCleanup(patientsList, onLocalDelete);
 }

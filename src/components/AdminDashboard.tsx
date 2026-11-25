@@ -8,6 +8,8 @@ import { Patient, Doctor, ActiveStaff, SystemConfig, TeamsNotification, Timeshee
 import GoogleSheetsBackupSection from './GoogleSheetsBackupSection';
 import { LeavePlanningModule } from './leave/LeavePlanningModule';
 import { TeamsChatAndLogModule } from './TeamsChatAndLogModule';
+import { FreelanceSummaryModal } from './FreelanceSummaryModal';
+import { ConfirmModal } from './ConfirmModal';
 import { syncStaffBetweenConfigAndLeave, formatBelgianDate } from '../services/leaveService';
 import { 
   getBelgianDateString, 
@@ -15,6 +17,8 @@ import {
   formatBelgianTimeHMS, 
   parseBelgianDateTimeToIso 
 } from '../services/belgianTime';
+import { findActiveOpenTimesheet, isStaffCurrentlyClockedIn } from '../services/timesheetSync';
+import { hasBackendApi } from '../services/apiCapability';
 import { getDetectedEnvironment, setEnvironmentOverride, isTestEnvironment, AppEnvironment } from '../config/environment';
 import { cloneProductionStaffToTest, resetTestDatabase } from '../firebase';
 import { 
@@ -52,7 +56,8 @@ import {
   Filter,
   AlertTriangle,
   Smartphone,
-  QrCode
+  QrCode,
+  FileSpreadsheet
 } from 'lucide-react';
 import QRCode from 'qrcode';
 
@@ -73,11 +78,20 @@ interface AdminDashboardProps {
   onUpdateTimesheet: (timesheet: Timesheet) => void;
   onDeleteTimesheet: (id: string) => void;
   onLockAdmin?: () => void;
-  onRunGdprAnonymize?: () => Promise<{ processed: number; anonymized: number }>;
+  onRunGdprAnonymize?: () => Promise<{
+    processed: number;
+    anonymized: number;
+    deleted?: number;
+    deletedPatients?: number;
+    deletedNotifications?: number;
+  }>;
   onTeamsNotify?: (messageText: string, target?: string, payload?: any) => Promise<boolean>;
   onSwitchView?: (view: 'kiosk' | 'split' | 'admin' | 'tiktijden') => void;
   onSyncStaff?: () => Promise<any>;
   onRestoreTimesheets?: (restored: Timesheet[]) => Promise<void>;
+  hasFullTimesheetHistory?: boolean;
+  isLoadingFullTimesheetHistory?: boolean;
+  onLoadFullTimesheetHistory?: () => Promise<number>;
 }
 
 export default function AdminDashboard({
@@ -101,10 +115,19 @@ export default function AdminDashboard({
   onTeamsNotify,
   onSwitchView,
   onSyncStaff,
-  onRestoreTimesheets
+  onRestoreTimesheets,
+  hasFullTimesheetHistory = false,
+  isLoadingFullTimesheetHistory = false,
+  onLoadFullTimesheetHistory
 }: AdminDashboardProps) {
-  // Tabs and filters inside Admin
+  // Tabs and filters inside Admin (keep LeavePlanningModule mounted once opened to avoid redundant Firestore snapshot re-reads)
   const [activeTab, setActiveTab] = useState<'overview' | 'config' | 'timesheets' | 'leave'>('overview');
+  const [hasVisitedLeaveTab, setHasVisitedLeaveTab] = useState(false);
+  useEffect(() => {
+    if (activeTab === 'leave') {
+      setHasVisitedLeaveTab(true);
+    }
+  }, [activeTab]);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedDoctorIds, setSelectedDoctorIds] = useState<string[]>([]);
   const [isDoctorDropdownOpen, setIsDoctorDropdownOpen] = useState(false);
@@ -180,10 +203,53 @@ export default function AdminDashboard({
   const [editingTsIn, setEditingTsIn] = useState<string>('');
   const [editingTsOut, setEditingTsOut] = useState<string>('');
 
-  // Smartphone App modal & QR code state
+  // Smartphone App modal & QR code state + Freelance monthly export modal
   const [showSmartphoneModal, setShowSmartphoneModal] = useState(false);
+  const [showFreelanceModal, setShowFreelanceModal] = useState(false);
   const [adminQrCodeUrl, setAdminQrCodeUrl] = useState('');
   const [copiedSmartphoneLink, setCopiedSmartphoneLink] = useState(false);
+
+  // Live waiting-time ticker (updates every 30s while on Live Patiëntenoverzicht, zero Firestore reads)
+  const [waitingNowMs, setWaitingNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (activeTab !== 'overview') return;
+    setWaitingNowMs(Date.now());
+    const timer = setInterval(() => {
+      setWaitingNowMs(Date.now());
+    }, 30 * 1000);
+    return () => clearInterval(timer);
+  }, [activeTab]);
+
+  const getPatientWaitingMinutes = (patient: Patient): number | null => {
+    if (patient.status !== 'Waiting') return null;
+    let arrivalMs: number | null = null;
+
+    if (patient.arrivalDate && patient.arrivalTime) {
+      const normalizedTime = patient.arrivalTime.trim().slice(0, 8);
+      const iso = parseBelgianDateTimeToIso(patient.arrivalDate, normalizedTime);
+      const parsed = new Date(iso).getTime();
+      if (!isNaN(parsed)) {
+        arrivalMs = parsed;
+      }
+    }
+
+    if (arrivalMs === null && patient.id?.startsWith('pat-')) {
+      const idTs = Number(patient.id.replace('pat-', ''));
+      if (!isNaN(idTs) && idTs > 1_600_000_000_000) {
+        arrivalMs = idTs;
+      }
+    }
+
+    if (arrivalMs === null) return null;
+    return Math.max(0, Math.floor((waitingNowMs - arrivalMs) / 60000));
+  };
+
+  const formatWaitingDuration = (mins: number): string => {
+    if (mins < 60) return `${mins} min`;
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m > 0 ? `${h}u ${m}m` : `${h}u`;
+  };
 
   const smartphoneAppUrl = React.useMemo(() => {
     if (typeof window === 'undefined') return '';
@@ -233,11 +299,26 @@ export default function AdminDashboard({
     setIsGdprRunning(true);
     try {
       const res = await onRunGdprAnonymize();
-      showToast(`🛡️ GDPR Opschoning voltooid: ${res.anonymized} dossiers geanonimiseerd (van ${res.processed} geanalyseerd).`, "success");
+      const patCount = res.deletedPatients ?? res.deleted ?? res.anonymized ?? 0;
+      const logCount = res.deletedNotifications ?? 0;
+      showToast(
+        `🛡️ Dagelijkse opschoning voltooid: ${patCount} patiënt(en) en ${logCount} Teams-log(s) van voorgaande dagen verwijderd.`,
+        "success"
+      );
     } catch (err: any) {
-      showToast("Fout bij uitvoeren van GDPR opschoning: " + (err?.message || 'Onbekende fout'), "warning");
+      showToast("Fout bij uitvoeren van dagelijkse opschoning: " + (err?.message || 'Onbekende fout'), "warning");
     } finally {
       setIsGdprRunning(false);
+    }
+  };
+
+  const handleLoadFullHistoryClick = async () => {
+    if (!onLoadFullTimesheetHistory || isLoadingFullTimesheetHistory) return;
+    try {
+      const total = await onLoadFullTimesheetHistory();
+      showToast(`Volledig tiktijden-historiek geladen (${total} registraties).`, "success");
+    } catch (err: any) {
+      showToast("Kon volledig historiek niet laden: " + (err?.message || 'Onbekende fout'), "warning");
     }
   };
 
@@ -284,8 +365,16 @@ export default function AdminDashboard({
     showToast(`Omschakeling naar ${nextEnv === 'test' ? 'Testomgeving (AI Studio)' : 'Productie-omgeving (GitHub)'}`, "info");
   };
 
-  const handleCloneStaffToTest = async () => {
-    if (!confirm("Weet u zeker dat u de actieve artsen en balie-medewerkers uit de productie-omgeving wilt kopiëren naar de testomgeving? Bestaande test-artsen worden bijgewerkt.")) return;
+  const [confirmDialog, setConfirmDialog] = React.useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning' | 'info';
+    onConfirm: () => void | Promise<void>;
+  } | null>(null);
+
+  const executeCloneStaffToTest = async () => {
+    setConfirmDialog(null);
     setIsCloningData(true);
     try {
       const res = await cloneProductionStaffToTest();
@@ -297,8 +386,18 @@ export default function AdminDashboard({
     }
   };
 
-  const handleResetTestData = async () => {
-    if (!confirm("🚨 Pas op: dit zal ALLE testgegevens in de testomgeving (patiënten, prikklok, verlofaanvragen, etc.) leegmaken. Dit heeft GEEN invloed op de productie op GitHub. Doorgaan?")) return;
+  const handleCloneStaffToTest = () => {
+    setConfirmDialog({
+      title: 'Personeel kopiëren naar testomgeving?',
+      message: 'Weet u zeker dat u de actieve artsen en balie-medewerkers uit de productie-omgeving wilt kopiëren naar de testomgeving? Bestaande test-artsen worden bijgewerkt.',
+      confirmLabel: 'Kopiëren naar Test',
+      variant: 'warning',
+      onConfirm: executeCloneStaffToTest
+    });
+  };
+
+  const executeResetTestData = async () => {
+    setConfirmDialog(null);
     setIsResettingTestData(true);
     try {
       await resetTestDatabase();
@@ -308,6 +407,16 @@ export default function AdminDashboard({
     } finally {
       setIsResettingTestData(false);
     }
+  };
+
+  const handleResetTestData = () => {
+    setConfirmDialog({
+      title: 'Testomgeving volledig leegmaken?',
+      message: 'Pas op: dit zal ALLE testgegevens in de testomgeving (patiënten, prikklok, verlofaanvragen, etc.) leegmaken. Dit heeft GEEN invloed op de productie op GitHub. Doorgaan?',
+      confirmLabel: 'Testgegevens wissen',
+      variant: 'danger',
+      onConfirm: executeResetTestData
+    });
   };
 
   const [testState, setTestState] = React.useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
@@ -324,30 +433,52 @@ export default function AdminDashboard({
     setTestError('');
 
     try {
-      const response = await fetch('/api/teams-notify', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          webhookUrl: tempWebhook,
-          messageText: '🧪 **Verbindingstest Geslaagd!** De koppeling met de aanmeldkiosk van Huidcentrum Gent werkt nu perfect met uw Power Automate flow of Microsoft Teams kanaal.',
-          title: 'Huidcentrum Gent - Kiosk Koppelingstest',
-          payload: {
-            "Meldingstype": "Systeemverbindingstest",
-            "Status": "Koppeling live! ✅",
-            "Tijdstip": formatBelgianTimeHM(new Date()),
-            "Details": "Dit is een automatisch gegenereerde test om de webhook-respons en payloads te verifiëren."
-          }
-        })
-      });
+      const testPayload = {
+        messageText: '🧪 **Verbindingstest Geslaagd!** De koppeling met de aanmeldkiosk van Huidcentrum Gent werkt nu perfect met uw Power Automate flow of Microsoft Teams kanaal.',
+        title: 'Huidcentrum Gent - Kiosk Koppelingstest',
+        payload: {
+          "Meldingstype": "Systeemverbindingstest",
+          "Status": "Koppeling live! ✅",
+          "Tijdstip": formatBelgianTimeHM(new Date()),
+          "Details": "Dit is een automatisch gegenereerde test om de webhook-respons en payloads te verifiëren."
+        }
+      };
 
-      const data = await response.json();
-      if (response.ok && data.status === 'success') {
-        setTestState('success');
+      if (await hasBackendApi()) {
+        const response = await fetch('/api/teams-notify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ webhookUrl: tempWebhook, ...testPayload })
+        });
+        const data = await response.json();
+        if (response.ok && data.status === 'success') {
+          setTestState('success');
+        } else {
+          setTestState('failed');
+          setTestError(data.message || `Foutcode ${response.status} teruggestuurd door uw webhook API.`);
+        }
       } else {
-        setTestState('failed');
-        setTestError(data.message || `Foutcode ${response.status} teruggestuurd door uw webhook API.`);
+        try {
+          const directRes = await fetch(tempWebhook, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...testPayload, text: testPayload.messageText })
+          });
+          if (directRes.ok) {
+            setTestState('success');
+          } else {
+            setTestState('failed');
+            setTestError(`Webhook gaf statuscode ${directRes.status} terug.`);
+          }
+        } catch {
+          await fetch(tempWebhook, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+            body: JSON.stringify({ ...testPayload, text: testPayload.messageText })
+          });
+          setTestState('success');
+        }
       }
     } catch (err: any) {
       setTestState('failed');
@@ -474,7 +605,6 @@ export default function AdminDashboard({
     onUpdateStaff(updated);
     setNewStaffName('');
     setNewStaffRole('');
-    syncStaffBetweenConfigAndLeave(updated, doctors).catch(err => console.warn(err));
     showToast(`Medewerker ${newSt.name} toegevoegd en gesynchroniseerd met verlofplanning.`, "success");
   };
 
@@ -493,7 +623,6 @@ export default function AdminDashboard({
     if (tempStaffId === staffToDelete.id && updated.length > 0) {
       setTempStaffId(updated[0].id);
     }
-    syncStaffBetweenConfigAndLeave(updated, doctors).catch(err => console.warn(err));
     showToast(`Medewerker ${staffToDelete.name} is succesvol verwijderd uit het personeelsbestand en verlofplanning.`, "success");
     setStaffToDelete(null);
   };
@@ -520,7 +649,6 @@ export default function AdminDashboard({
     });
     onUpdateStaff(updated);
     setEditingStaffId(null);
-    syncStaffBetweenConfigAndLeave(updated, doctors).catch(err => console.warn(err));
     showToast(`Gegevens bijgewerkt en gesynchroniseerd met verlofplanning.`, "success");
   };
 
@@ -529,6 +657,14 @@ export default function AdminDashboard({
   const waitingCount = patients.filter(p => p.status === 'Waiting').length;
   const calledCount = patients.filter(p => p.status === 'Called').length;
   const doneCount = patients.filter(p => p.status === 'Done').length;
+  const longWaitingCount = patients.filter(p => {
+    const mins = getPatientWaitingMinutes(p);
+    return mins !== null && mins >= 15;
+  }).length;
+  const criticalWaitingCount = patients.filter(p => {
+    const mins = getPatientWaitingMinutes(p);
+    return mins !== null && mins >= 30;
+  }).length;
   const lateCheckins = patients.filter(p => {
     if (!p.appointmentTime) return false;
     // Check if patient joined time exceeded appointment
@@ -710,8 +846,8 @@ export default function AdminDashboard({
       });
       showToast(`${staffMember.name} is succesvol ingeklokt om ${timeDisplay}.`, "success");
     } else {
-      // Find open timesheet for this staff member today
-      const openTs = timesheets.find(ts => ts.staffId === staffId && ts.date === dateStr && !ts.clockOut);
+      // Find open timesheet for this staff member (robust matching across mobile and desktop)
+      const openTs = findActiveOpenTimesheet(timesheets, staffId, staffMember.name);
       if (openTs) {
         onUpdateTimesheet({
           ...openTs,
@@ -1079,12 +1215,32 @@ export default function AdminDashboard({
               </div>
 
               <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-sm flex items-center gap-3">
-                <div className="h-10 w-10 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+                <div className={`h-10 w-10 rounded-lg flex items-center justify-center shrink-0 ${
+                  criticalWaitingCount > 0
+                    ? 'bg-rose-50 text-rose-600'
+                    : 'bg-amber-50 text-amber-600'
+                }`}>
                   <Hourglass className="h-5 w-5 animate-pulse" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-[10px] text-slate-400 font-semibold tracking-wider uppercase">In de Wachtzaal</div>
-                  <div className="text-lg font-bold text-slate-800">{waitingCount}</div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-lg font-bold text-slate-800">{waitingCount}</span>
+                    {longWaitingCount > 0 && (
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md border whitespace-nowrap ${
+                          criticalWaitingCount > 0
+                            ? 'bg-rose-100 text-rose-800 border-rose-300'
+                            : 'bg-amber-100 text-amber-800 border-amber-300'
+                        }`}
+                        title="Patiënten die al 15 minuten of langer wachten"
+                      >
+                        {criticalWaitingCount > 0
+                          ? `${criticalWaitingCount} ≥30m`
+                          : `${longWaitingCount} ≥15m`}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1357,6 +1513,7 @@ export default function AdminDashboard({
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-100 text-slate-500 uppercase font-mono tracking-wider font-semibold">
                       <th className="p-3">Aankomst</th>
+                      <th className="p-3 whitespace-nowrap">Wachttijd</th>
                       <th className="p-3">Patiënt Naam</th>
                       <th className="p-3">Geboortedatum</th>
                       <th className="p-3 whitespace-nowrap">Nieuwe patiënt</th>
@@ -1371,17 +1528,47 @@ export default function AdminDashboard({
                   <tbody>
                     {filteredPatients.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="text-center p-8 text-slate-400 font-medium">
+                        <td colSpan={9} className="text-center p-8 text-slate-400 font-medium">
                           Geen actieve aanmeldingen gevonden voor de gekozen filters.
                         </td>
                       </tr>
                     ) : (
                       filteredPatients.map((patient) => {
                         const doctorColor = doctors.find(d => d.id === patient.doctorId)?.avatarColor || 'bg-slate-400';
+                        const waitMins = getPatientWaitingMinutes(patient);
+                        const isCriticalWait = waitMins !== null && waitMins >= 30;
+                        const isElevatedWait = waitMins !== null && waitMins >= 15 && waitMins < 30;
+                        const rowHighlightClass = isCriticalWait
+                          ? 'border-l-4 border-l-rose-500 bg-rose-50/40 hover:bg-rose-50/70'
+                          : isElevatedWait
+                            ? 'border-l-4 border-l-amber-400 bg-amber-50/30 hover:bg-amber-50/60'
+                            : 'hover:bg-slate-50';
+
                         return (
-                          <tr key={patient.id} className="border-b border-slate-100 hover:bg-slate-50 transition">
+                          <tr key={patient.id} className={`border-b border-slate-100 transition ${rowHighlightClass}`}>
                             <td className="p-3 font-mono text-slate-600 font-bold whitespace-nowrap">
                               {patient.arrivalTime}
+                            </td>
+                            <td className="p-3 whitespace-nowrap">
+                              {patient.status === 'Waiting' && waitMins !== null ? (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-[11px] border ${
+                                    isCriticalWait
+                                      ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                      : isElevatedWait
+                                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  }`}
+                                  title={`Wacht sinds ${patient.arrivalTime}`}
+                                >
+                                  <Clock className="h-3 w-3 shrink-0" />
+                                  <span>{formatWaitingDuration(waitMins)}</span>
+                                </span>
+                              ) : patient.status === 'Called' ? (
+                                <span className="text-[11px] font-medium text-indigo-600">Binnen</span>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">—</span>
+                              )}
                             </td>
                             <td className="p-3 font-semibold text-slate-900">
                               {patient.firstName} {patient.lastName}
@@ -1691,15 +1878,15 @@ export default function AdminDashboard({
                     <ShieldCheck className="h-4 w-4" />
                   </div>
                   <div>
-                    <h3 className="font-bold text-slate-800 text-base">GDPR & Gegevensretentie</h3>
+                    <h3 className="font-bold text-slate-800 text-base">GDPR & Dagelijkse Opschoning</h3>
                   </div>
                 </div>
 
                 <div className="space-y-3.5 text-xs">
                   <div className="flex items-center justify-between p-2.5 bg-slate-50 rounded-lg border border-slate-200">
                     <div>
-                      <span className="font-bold text-slate-800 block">Automatische anonimisering</span>
-                      <span className="text-[10px] text-slate-500">Nachtelijke opschoning van patiëntidentifiers</span>
+                      <span className="font-bold text-slate-800 block">Automatische middernacht-verwijdering (00:00)</span>
+                      <span className="text-[10px] text-slate-500">Live patiëntenoverzicht en Teams-logs elke nacht om middernacht automatisch leegmaken</span>
                     </div>
                     <label className="relative inline-flex items-center cursor-pointer">
                       <input
@@ -1709,7 +1896,7 @@ export default function AdminDashboard({
                           const val = e.target.checked;
                           setTempGdprAuto(val);
                           onUpdateConfig({ gdprAutoAnonymize: val });
-                          showToast(val ? "GDPR automatische anonimisering ingeschakeld." : "GDPR automatische anonimisering uitgeschakeld.", "info");
+                          showToast(val ? "Automatische middernacht-opschoning ingeschakeld." : "Automatische middernacht-opschoning uitgeschakeld.", "info");
                         }}
                         className="sr-only peer"
                       />
@@ -1717,27 +1904,9 @@ export default function AdminDashboard({
                     </label>
                   </div>
 
-                  <div>
-                    <label className="block font-semibold text-slate-700 mb-1">
-                      Bewaartermijn voor identificatoren:
-                    </label>
-                    <select
-                      value={tempRetentionHours}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        setTempRetentionHours(val);
-                        onUpdateConfig({ gdprRetentionHours: val });
-                        showToast(`Bewaartermijn aangepast naar ${val} uur.`, "info");
-                      }}
-                      className="w-full p-2 rounded-lg border border-slate-200 bg-slate-50 font-semibold text-slate-800"
-                    >
-                      <option value={12}>12 uur (Dagdeel-gebonden)</option>
-                      <option value={24}>24 uur (Aanbevolen & Standaard)</option>
-                      <option value={48}>48 uur (2 dagen)</option>
-                      <option value={72}>72 uur (3 dagen)</option>
-                      <option value={168}>7 dagen (168 uur)</option>
-                    </select>
-                  </div>
+                  <p className="text-[11px] text-slate-500 bg-slate-50 p-2.5 rounded-lg border border-slate-200/80 leading-relaxed">
+                    Elke nacht om 00:00 (Belgische tijd) worden alle aangemelde patiënten van het live overzicht én alle Teams-logs van de voorbije dag automatisch verwijderd. Ook wanneer computers pas &apos;s ochtends worden geopend, wordt dit direct bijgewerkt.
+                  </p>
 
                   <button
                     type="button"
@@ -1746,7 +1915,7 @@ export default function AdminDashboard({
                     className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold py-2 rounded-lg transition cursor-pointer text-xs flex items-center justify-center gap-1.5 shadow-xs"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${isGdprRunning ? 'animate-spin' : ''}`} />
-                    <span>{isGdprRunning ? 'Anonimiseren...' : 'Voer GDPR-Opschoning Nu Uit'}</span>
+                    <span>{isGdprRunning ? 'Opschonen...' : 'Verwijder Oude Patiënten & Teams-logs Nu'}</span>
                   </button>
                 </div>
               </div>
@@ -2134,6 +2303,15 @@ export default function AdminDashboard({
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
+                  onClick={() => setShowFreelanceModal(true)}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                  title="Exporteer maandoverzicht met gewerkte uren en decimale uren per freelance verpleegkundige"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>Freelance Maandoverzicht</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowSmartphoneModal(true)}
                   className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs border border-indigo-200/80 transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
                 >
@@ -2159,8 +2337,7 @@ export default function AdminDashboard({
                   <h4 className="font-bold text-sm text-slate-700 mb-3">Snel In/Uit Klokken</h4>
                   <div className="flex flex-col gap-2">
                     {activeStaffList.map(staff => {
-                      const todayStr = getBelgianDateString();
-                      const openTs = timesheets.find(ts => ts.staffId === staff.id && ts.date === todayStr && !ts.clockOut);
+                      const openTs = findActiveOpenTimesheet(timesheets, staff.id, staff.name);
                       return (
                         <div key={staff.id} className="flex justify-between items-center p-2 bg-white rounded-lg border border-slate-100 shadow-sm text-xs">
                           <span className="font-medium">{staff.name}</span>
@@ -2257,6 +2434,27 @@ export default function AdminDashboard({
                       </select>
                     </div>
                   </div>
+                  {onLoadFullTimesheetHistory && (
+                    <div className="flex items-center gap-2">
+                      {hasFullTimesheetHistory ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold">
+                          <CheckCircle className="h-3.5 w-3.5 text-emerald-600" />
+                          Volledig historiek geladen
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleLoadFullHistoryClick}
+                          disabled={isLoadingFullTimesheetHistory}
+                          title="Standaard worden de 400 recentste tiktijden live gesynchroniseerd om uw Firestore dagquotum te sparen. Klik hier om oudere maanden op te halen."
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white hover:bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold transition cursor-pointer shadow-2xs disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 text-indigo-600 ${isLoadingFullTimesheetHistory ? 'animate-spin' : ''}`} />
+                          <span>{isLoadingFullTimesheetHistory ? 'Historiek laden...' : 'Laad volledig historiek'}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="overflow-x-auto border border-slate-200 rounded-xl max-h-[400px] overflow-y-auto">
@@ -2354,11 +2552,18 @@ export default function AdminDashboard({
                                       <Pencil className="h-3.5 w-3.5 inline" />
                                     </button>
                                     <button 
-                                      onClick={() => { 
-                                        if (confirm(`Tiktijd van ${ts.staffName || 'medewerker'} definitief verwijderen?`)) {
-                                          onDeleteTimesheet(ts.id);
-                                          showToast("Tiktijd definitief verwijderd.", "success");
-                                        }
+                                      onClick={() => {
+                                        setConfirmDialog({
+                                          title: 'Tiktijd verwijderen?',
+                                          message: `Tiktijd van ${ts.staffName || 'medewerker'} (${ts.date ? formatBelgianDate(ts.date) : '-'}, ${inTimeStr}) definitief verwijderen?`,
+                                          confirmLabel: 'Definitief verwijderen',
+                                          variant: 'danger',
+                                          onConfirm: () => {
+                                            setConfirmDialog(null);
+                                            onDeleteTimesheet(ts.id);
+                                            showToast("Tiktijd definitief verwijderd.", "success");
+                                          }
+                                        });
                                       }} 
                                       className="text-slate-400 hover:text-red-500 transition cursor-pointer p-1 rounded-md hover:bg-red-50" 
                                       title="Verwijder"
@@ -2395,9 +2600,9 @@ export default function AdminDashboard({
           </div>
         )}
 
-        {/* Tab 5: Verlofplanning Module */}
-        {activeTab === 'leave' && (
-          <div className="p-6">
+        {/* Tab 5: Verlofplanning Module (kept mounted once opened to conserve Firestore listeners/reads) */}
+        {(activeTab === 'leave' || hasVisitedLeaveTab) && (
+          <div className={activeTab === 'leave' ? 'p-6' : 'hidden'}>
             <LeavePlanningModule
               activeStaffList={activeStaffList}
               doctors={doctors}
@@ -2526,6 +2731,28 @@ export default function AdminDashboard({
           </div>
         </div>
       )}
+      {/* FREELANCE MONTHLY SUMMARY & EXPORT MODAL (W2) */}
+      <FreelanceSummaryModal
+        isOpen={showFreelanceModal}
+        onClose={() => setShowFreelanceModal(false)}
+        timesheets={timesheets}
+        staffList={activeStaffList}
+        initialMonth={selectedTsMonth}
+        initialStaffId={selectedTsStaff}
+        hasFullTimesheetHistory={hasFullTimesheetHistory}
+        isLoadingFullTimesheetHistory={isLoadingFullTimesheetHistory}
+        onLoadFullTimesheetHistory={onLoadFullTimesheetHistory}
+        onNotify={showToast}
+      />
+      <ConfirmModal
+        isOpen={!!confirmDialog}
+        title={confirmDialog?.title || ''}
+        message={confirmDialog?.message || ''}
+        confirmLabel={confirmDialog?.confirmLabel}
+        variant={confirmDialog?.variant}
+        onConfirm={() => { confirmDialog?.onConfirm(); }}
+        onCancel={() => setConfirmDialog(null)}
+      />
     </div>
   );
 }

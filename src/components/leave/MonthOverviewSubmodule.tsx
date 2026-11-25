@@ -21,6 +21,7 @@ import {
   findMatchingStaff,
   isLeaveRequestForStaff
 } from '../../services/leaveService';
+import { ConfirmModal } from '../ConfirmModal';
 import {
   ChevronLeft,
   ChevronRight,
@@ -78,6 +79,13 @@ export const MonthOverviewSubmodule: React.FC<MonthOverviewSubmoduleProps> = ({
 
   // Selected leave detail modal
   const [activeSpanModal, setActiveSpanModal] = useState<WeekSpan | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning' | 'info';
+    onConfirm: () => void | Promise<void>;
+  } | null>(null);
 
   // Quick Add leave modal
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -698,14 +706,34 @@ export const MonthOverviewSubmodule: React.FC<MonthOverviewSubmoduleProps> = ({
                         <span className="text-[10px] text-slate-500">
                           {req.slot === 'HELE_DAG' ? 'Hele dag' : req.slot}
                         </span>
-                        {onDirectCancelLeave && (
+                        {onUpdateStatus && req.status === 'aangevraagd' && (
                           <button
                             type="button"
                             onClick={async () => {
-                              if (window.confirm(`Verlof op ${formatBelgianDate(req.date)} annuleren?`)) {
-                                await onDirectCancelLeave(req.id);
-                                setActiveSpanModal(null);
-                              }
+                              await onUpdateStatus(req.id, 'goedgekeurd');
+                              setActiveSpanModal(null);
+                            }}
+                            className="p-1 text-emerald-600 hover:bg-emerald-50 rounded transition cursor-pointer"
+                            title="Keur deze dag goed"
+                          >
+                            <Check className="w-3 h-3 stroke-[2.5]" />
+                          </button>
+                        )}
+                        {onDirectCancelLeave && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDialog({
+                                title: 'Verlof annuleren?',
+                                message: `Weet u zeker dat u het verlof op ${formatBelgianDate(req.date)} wilt annuleren?`,
+                                confirmLabel: 'Verlof annuleren',
+                                variant: 'danger',
+                                onConfirm: async () => {
+                                  setConfirmDialog(null);
+                                  await onDirectCancelLeave(req.id);
+                                  setActiveSpanModal(null);
+                                }
+                              });
                             }}
                             className="p-1 text-rose-600 hover:bg-rose-50 rounded transition cursor-pointer"
                             title="Annuleer deze dag"
@@ -722,21 +750,46 @@ export const MonthOverviewSubmodule: React.FC<MonthOverviewSubmoduleProps> = ({
 
             {/* Modal Actions */}
             <div className="mt-4 flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
-              {onDirectCancelLeave && activeSpanModal.requests.length === 1 && activeSpanModal.requests[0].type !== 'feestdag' && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (window.confirm('Weet u zeker dat u dit verlof wilt annuleren?')) {
-                      await onDirectCancelLeave(activeSpanModal.requests[0].id);
+              <div className="flex items-center gap-1.5">
+                {onUpdateStatus && activeSpanModal.requests.length === 1 && activeSpanModal.requests[0].status === 'aangevraagd' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onUpdateStatus(activeSpanModal.requests[0].id, 'goedgekeurd');
                       setActiveSpanModal(null);
-                    }
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-bold transition flex items-center gap-1 cursor-pointer"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>Annuleren</span>
-                </button>
-              )}
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-bold transition flex items-center gap-1 cursor-pointer"
+                  >
+                    <Check className="w-3 h-3 stroke-[2.5]" />
+                    <span>Goedkeuren</span>
+                  </button>
+                )}
+
+                {onDirectCancelLeave && activeSpanModal.requests.length === 1 && activeSpanModal.requests[0].type !== 'feestdag' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = activeSpanModal.requests[0].id;
+                      const targetDate = activeSpanModal.requests[0].date;
+                      setConfirmDialog({
+                        title: 'Verlof annuleren?',
+                        message: `Weet u zeker dat u dit verlof op ${formatBelgianDate(targetDate)} wilt annuleren?`,
+                        confirmLabel: 'Verlof annuleren',
+                        variant: 'danger',
+                        onConfirm: async () => {
+                          setConfirmDialog(null);
+                          await onDirectCancelLeave(targetId);
+                          setActiveSpanModal(null);
+                        }
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-bold transition flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Annuleren</span>
+                  </button>
+                )}
+              </div>
 
               {activeSpanModal.requests.length === 1 && activeSpanModal.requests[0].type === 'feestdag' && (
                 <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-[11px] font-bold">
@@ -917,6 +970,16 @@ export const MonthOverviewSubmodule: React.FC<MonthOverviewSubmoduleProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={!!confirmDialog}
+        title={confirmDialog?.title || ''}
+        message={confirmDialog?.message || ''}
+        confirmLabel={confirmDialog?.confirmLabel}
+        variant={confirmDialog?.variant}
+        onConfirm={() => { confirmDialog?.onConfirm(); }}
+        onCancel={() => setConfirmDialog(null)}
+      />
     </div>
   );
 };

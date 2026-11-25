@@ -8,14 +8,15 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
-  doc,
   onSnapshot,
   writeBatch,
   query,
   where,
-  getDocs
+  getDocs,
+  type DocumentReference
 } from 'firebase/firestore';
-import { db, col, docRef, getDetectedEnvironment } from '../../firebase';
+import { db, col, docRef, getDetectedEnvironment, commitBatchedDeletes, commitBatchedOps } from '../../firebase';
+import { hasBackendApi } from '../../services/apiCapability';
 import {
   StaffMember,
   LeaveRequest,
@@ -58,9 +59,10 @@ import {
   CheckSquare,
   Layers,
   Download,
-  RotateCcw
+  RotateCcw,
+  History
 } from 'lucide-react';
-import { formatBelgianTimeHM } from '../../services/belgianTime';
+import { formatBelgianTimeHM, getBelgianDateString } from '../../services/belgianTime';
 
 type SubTab =
   | 'week_overview'
@@ -74,6 +76,15 @@ function sanitizeForFirestore(obj: any): any {
   return JSON.parse(JSON.stringify(obj, (key, value) => {
     return value === undefined ? null : value;
   }));
+}
+
+/**
+ * Guarded backend fetch for /api/leave/* endpoints.
+ * Returns null immediately on static GitHub Pages deployments (avoiding 404 console spam).
+ */
+async function leaveApiFetch(url: string, init?: RequestInit): Promise<Response | null> {
+  if (!(await hasBackendApi())) return null;
+  return fetch(url, init);
 }
 
 export interface LeavePlanningModuleProps {
@@ -134,6 +145,35 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   const [activeSubTab, setActiveSubTab] = useState<SubTab>('week_overview');
   const [showRestoreModal, setShowRestoreModal] = useState(false);
   const deletedRequestIdsRef = useRef<Set<string>>(getDeletedLeaveIds());
+
+  const currentBelgianYear = Number(getBelgianDateString().slice(0, 4)) || new Date().getFullYear();
+  const leaveHistoryCutoffDate = `${currentBelgianYear - 1}-01-01`;
+  const [hasFullLeaveHistory, setHasFullLeaveHistory] = useState(false);
+  const [isLoadingFullLeaveHistory, setIsLoadingFullLeaveHistory] = useState(false);
+  const fullLeaveHistoryRef = useRef<LeaveRequest[]>([]);
+
+  // Soft-delete leave requests strictly in the active environment collection (never cross-env)
+  const softDeleteLeaveRequestsInFirestore = (ids: Iterable<string>) => {
+    const idList = Array.from(new Set(ids)).filter(Boolean);
+    if (idList.length === 0) return;
+    const deletedAt = new Date().toISOString();
+    commitBatchedOps(idList, (batch, id) => {
+      batch.set(
+        docRef('leave_requests', id),
+        { id, deleted: true, deletedAt, updated_at: deletedAt },
+        { merge: true }
+      );
+    }).catch(err => {
+      console.warn('Firestore soft-delete batch failed, falling back to individual writes:', err);
+      idList.forEach(id => {
+        setDoc(
+          docRef('leave_requests', id),
+          { id, deleted: true, deletedAt, updated_at: deletedAt },
+          { merge: true }
+        ).catch(() => {});
+      });
+    });
+  };
 
   // Firestore & Local Cache Collections Data
   const [staffList, setStaffList] = useState<StaffMember[]>(() => {
@@ -241,6 +281,8 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   useEffect(() => {
     const handleEnvChange = (e: any) => {
       const newEnv = e.detail?.environment || getDetectedEnvironment();
+      fullLeaveHistoryRef.current = [];
+      setHasFullLeaveHistory(false);
       setCurrentEnv(newEnv);
     };
     window.addEventListener('hcg_environment_changed', handleEnvChange);
@@ -252,29 +294,59 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   // =========================================================================
   useEffect(() => {
     let isMounted = true;
-    fetch('/api/leave/data')
-      .then(res => res.json())
+    hasBackendApi()
+      .then(available => {
+        if (!isMounted || !available) return null;
+        return fetch('/api/leave/data').then(res => (res.ok ? res.json() : null));
+      })
       .then(data => {
         if (!isMounted || !data) return;
+
+        // Incorporate server-shared leave tombstones first so deletions on other PCs apply immediately
+        if (Array.isArray(data.deletedIds) && data.deletedIds.length > 0) {
+          data.deletedIds.forEach((id: string) => {
+            if (id) deletedRequestIdsRef.current.add(id);
+          });
+          recordDeletedLeaveIds(data.deletedIds);
+        }
         const deletedIds = getDeletedLeaveIds();
 
         // 1. Staff
         if (Array.isArray(data.staff) && data.staff.length > 0) {
-          setStaffList(prev => (prev.length === 0 ? data.staff : prev));
+          setStaffList(prev => {
+            if (prev.length === 0) return data.staff;
+            const staffMap = new Map(prev.map(s => [s.id, s]));
+            data.staff.forEach((s: StaffMember) => {
+              staffMap.set(s.id, { ...(staffMap.get(s.id) || {}), ...s });
+            });
+            return Array.from(staffMap.values());
+          });
         }
 
-        // 2. Requests
-        if (Array.isArray(data.requests) && data.requests.length > 0) {
+        // 2. Requests (also run if deletedIds arrived so deleted entries are evicted from local state)
+        if ((Array.isArray(data.requests) && data.requests.length > 0) || (Array.isArray(data.deletedIds) && data.deletedIds.length > 0)) {
           setLeaveRequests(prev => {
             const map = new Map<string, LeaveRequest>();
             prev.forEach(r => {
-              if (!deletedIds.has(r.id) && !deletedRequestIdsRef.current.has(r.id)) {
+              if (!deletedIds.has(r.id) && !deletedRequestIdsRef.current.has(r.id) && !r.deleted) {
                 map.set(r.id, r);
               }
             });
-            data.requests.forEach((r: LeaveRequest) => {
-              if (!deletedIds.has(r.id) && !deletedRequestIdsRef.current.has(r.id) && !isDummyLeaveRequest(r)) {
-                if (!map.has(r.id)) {
+            (Array.isArray(data.requests) ? data.requests : []).forEach((r: LeaveRequest) => {
+              if (!r.deleted && !deletedIds.has(r.id) && !deletedRequestIdsRef.current.has(r.id) && !isDummyLeaveRequest(r)) {
+                if (map.has(r.id)) {
+                  // Merge updated fields from server store (e.g. status changes, type changes, updated notes)
+                  const existing = map.get(r.id)!;
+                  map.set(r.id, {
+                    ...existing,
+                    ...r,
+                    status: r.status || existing.status,
+                    note: r.note !== undefined ? r.note : existing.note,
+                    type: r.type || existing.type,
+                    slot: r.slot || existing.slot,
+                    units: r.units || existing.units
+                  });
+                } else {
                   map.set(r.id, r);
                 }
               }
@@ -291,17 +363,31 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
 
         // 3. Overrides
         if (data.overrides && typeof data.overrides === 'object') {
-          setShiftOverrides(prev => ({ ...data.overrides, ...prev }));
+          setShiftOverrides(prev => ({ ...prev, ...data.overrides }));
         }
 
         // 4. Comments
         if (Array.isArray(data.comments) && data.comments.length > 0) {
-          setComments(prev => (prev.length === 0 ? data.comments : prev));
+          setComments(prev => {
+            if (prev.length === 0) return data.comments;
+            const commentMap = new Map(prev.map(c => [c.id, c]));
+            data.comments.forEach((c: GeneralComment) => {
+              commentMap.set(c.id, { ...(commentMap.get(c.id) || {}), ...c });
+            });
+            return Array.from(commentMap.values());
+          });
         }
 
         // 5. Todos
         if (Array.isArray(data.todos) && data.todos.length > 0) {
-          setTodos(prev => (prev.length === 0 ? data.todos : prev));
+          setTodos(prev => {
+            if (prev.length === 0) return data.todos;
+            const todoMap = new Map(prev.map(t => [t.id, t]));
+            data.todos.forEach((t: TodoItem) => {
+              todoMap.set(t.id, { ...(todoMap.get(t.id) || {}), ...t });
+            });
+            return Array.from(todoMap.values());
+          });
         }
       })
       .catch(err => console.warn('Could not load initial server leave data:', err));
@@ -323,9 +409,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
           const list: StaffMember[] = [];
           snapshot.forEach(d => {
             const data = d.data() as StaffMember;
-            if (isDummyPersonnel(d.id, data.name)) {
-              deleteDoc(d.ref).catch(() => {});
-            } else {
+            if (!isDummyPersonnel(d.id, data.name)) {
               list.push({ ...data, id: d.id });
             }
           });
@@ -347,28 +431,76 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       }
     );
 
-    // 2. Leave Requests
-    const unsubRequests = onSnapshot(
+    // 2. Leave Requests (bounded rolling window: last year + current year + future)
+    // Older historical years can be fetched on demand via "Laad oudere jaren".
+    const leaveRequestsQuery = query(
       col('leave_requests'),
+      where('date', '>=', leaveHistoryCutoffDate)
+    );
+    const unsubRequests = onSnapshot(
+      leaveRequestsQuery,
       snapshot => {
         const list: LeaveRequest[] = [];
+        const deletedIds = getDeletedLeaveIds();
+        const newlyDeletedIds: string[] = [];
 
         snapshot.forEach(d => {
-          const data = d.data() as Partial<LeaveRequest>;
-          if (isDummyLeaveRequest(data) || !data.staff_id || !data.date) {
+          const data = d.data() as Partial<LeaveRequest> & { deleted?: boolean };
+          if (data?.deleted === true) {
+            deletedRequestIdsRef.current.add(d.id);
+            newlyDeletedIds.push(d.id);
+            return;
+          }
+          if (
+            isDummyLeaveRequest(data) ||
+            !data.staff_id ||
+            !data.date ||
+            deletedIds.has(d.id) ||
+            deletedRequestIdsRef.current.has(d.id)
+          ) {
             return;
           }
           const req = { ...data, id: d.id } as LeaveRequest;
           list.push(req);
         });
 
-        // Set authoritative Firestore list directly
-        setLeaveRequests(list);
-        try {
-          const json = JSON.stringify(list);
-          localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), json);
-          localStorage.setItem('derm_leave_requests_store', json);
-        } catch (e) {}
+        if (newlyDeletedIds.length > 0) {
+          recordDeletedLeaveIds(newlyDeletedIds);
+        }
+
+        // Set authoritative Firestore list directly, preserving on-demand older history and recent optimistic additions
+        setLeaveRequests(prev => {
+          const map = new Map<string, LeaveRequest>();
+          // Keep previously fetched historical requests (< leaveHistoryCutoffDate) if user loaded them
+          fullLeaveHistoryRef.current.forEach(item => {
+            if (
+              item.date < leaveHistoryCutoffDate &&
+              !deletedIds.has(item.id) &&
+              !deletedRequestIdsRef.current.has(item.id)
+            ) {
+              map.set(item.id, item);
+            }
+          });
+          list.forEach(item => {
+            map.set(item.id, item);
+          });
+          // Retain recent local optimistic requests (< 10s old) that haven't arrived yet
+          const tenSecsAgo = Date.now() - 10000;
+          prev.forEach(p => {
+            if (!map.has(p.id) && !deletedIds.has(p.id) && !deletedRequestIdsRef.current.has(p.id)) {
+              if (p.created_at && new Date(p.created_at).getTime() > tenSecsAgo) {
+                map.set(p.id, p);
+              }
+            }
+          });
+          const merged = Array.from(map.values());
+          try {
+            const json = JSON.stringify(merged);
+            localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), json);
+            localStorage.setItem('derm_leave_requests_store', json);
+          } catch (e) {}
+          return merged;
+        });
       },
       err => {
         console.warn('Firestore leave_requests listener (using local cache):', err);
@@ -463,6 +595,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
 
   const fetchBackupStatus = async () => {
     try {
+      if (!(await hasBackendApi())) return;
       const res = await fetch('/api/leave/sheets-backup-status');
       if (res.ok) {
         const data = await res.json();
@@ -496,8 +629,8 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    // Server-backed persistence
-    fetch('/api/leave/comments', {
+    // Server-backed persistence (skipped cleanly on static GitHub Pages)
+    leaveApiFetch('/api/leave/comments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newComment)
@@ -519,7 +652,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch('/api/leave/comments', {
+    leaveApiFetch('/api/leave/comments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: commentId, archived: true, deleted_at: deletedAt })
@@ -541,7 +674,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch('/api/leave/comments', {
+    leaveApiFetch('/api/leave/comments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: commentId, archived: false, deleted_at: null })
@@ -563,7 +696,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch(`/api/leave/comments/${commentId}`, { method: 'DELETE' })
+    leaveApiFetch(`/api/leave/comments/${commentId}`, { method: 'DELETE' })
       .catch(err => console.warn('Server comment permanent delete failed:', err));
 
     deleteDoc(docRef('leave_comments', commentId))
@@ -587,7 +720,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch('/api/leave/todos', {
+    leaveApiFetch('/api/leave/todos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newTodo)
@@ -606,7 +739,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch('/api/leave/todos', {
+    leaveApiFetch('/api/leave/todos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: todoId, is_completed: !currentCompleted, archived: !currentCompleted })
@@ -627,7 +760,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch(`/api/leave/todos/${todoId}`, { method: 'DELETE' })
+    leaveApiFetch(`/api/leave/todos/${todoId}`, { method: 'DELETE' })
       .catch(err => console.warn('Server todo delete failed:', err));
 
     deleteDoc(docRef('leave_todos', todoId))
@@ -643,7 +776,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch('/api/leave/todos', {
+    leaveApiFetch('/api/leave/todos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: todoId, is_completed: false, archived: false })
@@ -714,6 +847,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       units: slot === 'HELE_DAG' ? 1.0 : 0.5,
       type: type,
       status: 'aangevraagd',
+      deleted: false,
       ...(note?.trim() ? { note: note.trim() } : {}),
       created_at: existingSameSlot?.created_at || existingFullDay?.created_at || new Date().toISOString()
     };
@@ -732,6 +866,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
         units: 0.5,
         type: existingFullDay.type,
         status: existingFullDay.status,
+        deleted: false,
         created_at: existingFullDay.created_at || new Date().toISOString()
       };
       if (existingFullDay.id !== targetId) {
@@ -769,32 +904,29 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
     unmarkDeletedLeaveId(updatedRequest.id);
     deletedRequestIdsRef.current.delete(updatedRequest.id);
 
-    // 4. Reliable persistence to server store (cross-browser & refresh resilient)
+    // 4. Reliable persistence to server store (only when backend exists)
     const itemsToPersist = splitDocToWrite ? [updatedRequest, splitDocToWrite] : [updatedRequest];
-    fetch('/api/leave/requests', {
+    leaveApiFetch('/api/leave/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(itemsToPersist)
     }).catch(err => console.warn('Server direct leave write failed:', err));
 
     if (toDeleteFromDb.length > 0) {
-      fetch('/api/leave/requests/delete-batch', {
+      leaveApiFetch('/api/leave/requests/delete-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: toDeleteFromDb })
       }).catch(err => console.warn('Server batch delete failed:', err));
     }
 
-    // 5. Reliable direct persistence to Firestore
+    // 5. Reliable direct persistence to Firestore (soft-delete so other PCs catch removals reliably)
     if (toDeleteFromDb.length > 0) {
       toDeleteFromDb.forEach(oldId => {
         deletedRequestIdsRef.current.add(oldId);
       });
       recordDeletedLeaveIds(toDeleteFromDb);
-      toDeleteFromDb.forEach(oldId => {
-        deleteDoc(doc(db, 'test_leave_requests', oldId)).catch(() => {});
-        deleteDoc(doc(db, 'leave_requests', oldId)).catch(() => {});
-      });
+      softDeleteLeaveRequestsInFirestore(toDeleteFromDb);
     }
 
     try {
@@ -840,6 +972,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
             units: 0.5,
             type: r.type,
             status: r.status,
+            deleted: false,
             created_at: r.created_at || new Date().toISOString()
           };
         }
@@ -876,9 +1009,8 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       });
 
       keysToClear.forEach(k => {
-        deleteDoc(doc(db, 'test_leave_config', `override_${k}`)).catch(() => {});
-        deleteDoc(doc(db, 'leave_config', `override_${k}`)).catch(() => {});
-        fetch(`/api/leave/overrides/${k}`, { method: 'DELETE' }).catch(() => {});
+        deleteDoc(docRef('leave_config', `override_${k}`)).catch(() => {});
+        leaveApiFetch(`/api/leave/overrides/${k}`, { method: 'DELETE' }).catch(() => {});
       });
     }
 
@@ -896,28 +1028,23 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    // 2. Persist deletion and any split to server store
-    fetch('/api/leave/requests/delete-batch', {
+    // 2. Persist deletion and any split to server store (when backend exists)
+    leaveApiFetch('/api/leave/requests/delete-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: Array.from(idsToDelete) })
     }).catch(err => console.warn('Server direct leave delete failed:', err));
 
     if (splitDocToWrite) {
-      fetch('/api/leave/requests', {
+      leaveApiFetch('/api/leave/requests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify([splitDocToWrite])
       }).catch(err => console.warn('Server split leave create failed:', err));
     }
 
-    // 3. Persist deletion to Firestore in BOTH test and prod collections
-    idsToDelete.forEach(id => {
-      deleteDoc(doc(db, 'test_leave_requests', id))
-        .catch(err => console.warn('Firestore test leave delete failed:', err));
-      deleteDoc(doc(db, 'leave_requests', id))
-        .catch(err => console.warn('Firestore prod leave delete failed:', err));
-    });
+    // 3. Soft-delete strictly in the active environment's leave_requests collection
+    softDeleteLeaveRequestsInFirestore(idsToDelete);
 
     if (splitDocToWrite) {
       setDoc(docRef('leave_requests', splitDocToWrite.id), sanitizeForFirestore(splitDocToWrite))
@@ -927,9 +1054,10 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
 
   const handleDirectSwitchLeaveType = async (requestId: string, newType: LeaveType) => {
     if (!requestId) return;
+    const now = new Date().toISOString();
     const existing = leaveRequests.find(r => r.id === requestId);
     const updated: LeaveRequest = existing
-      ? { ...existing, type: newType, status: 'aangevraagd' }
+      ? { ...existing, type: newType, status: 'aangevraagd', updated_at: now }
       : {
           id: requestId,
           staff_id: '',
@@ -937,7 +1065,8 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
           slot: 'HELE_DAG',
           units: 1,
           type: newType,
-          status: 'aangevraagd'
+          status: 'aangevraagd',
+          updated_at: now
         };
 
     // 1. ZERO-LATENCY OPTIMISTIC UPDATE
@@ -947,19 +1076,22 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
           return {
             ...r,
             type: newType,
-            status: 'aangevraagd' as LeaveStatus
+            status: 'aangevraagd' as LeaveStatus,
+            updated_at: now
           };
         }
         return r;
       });
       try {
-        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), JSON.stringify(next));
+        const json = JSON.stringify(next);
+        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), json);
+        localStorage.setItem('derm_leave_requests_store', json);
       } catch (e) {}
       return next;
     });
 
-    // 2. PERSIST TO SERVER STORE
-    fetch('/api/leave/requests', {
+    // 2. PERSIST TO SERVER STORE (when backend exists)
+    leaveApiFetch('/api/leave/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify([updated])
@@ -972,7 +1104,8 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
     } else {
       updateDoc(docRef('leave_requests', requestId), {
         type: newType,
-        status: 'aangevraagd'
+        status: 'aangevraagd',
+        updated_at: now
       }).catch(err => console.warn('Firestore switch leave type failed:', err));
     }
   };
@@ -1004,6 +1137,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
         units: 0.5,
         type: existingFullDay.type,
         status: existingFullDay.status,
+        deleted: false,
         created_at: existingFullDay.created_at || new Date().toISOString()
       };
     }
@@ -1032,28 +1166,29 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    // Server-backed persistence
-    fetch('/api/leave/overrides', {
+    // Server-backed persistence (when backend exists)
+    leaveApiFetch('/api/leave/overrides', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: overrideKey, status })
     }).catch(err => console.warn('Server shift override failed:', err));
 
     if (docToDelete) {
-      fetch(`/api/leave/requests/${docToDelete}`, { method: 'DELETE' }).catch(() => {});
+      deletedRequestIdsRef.current.add(docToDelete);
+      recordDeletedLeaveIds([docToDelete]);
+      leaveApiFetch(`/api/leave/requests/${docToDelete}`, { method: 'DELETE' }).catch(() => {});
     }
     if (splitDocToWrite) {
-      fetch('/api/leave/requests', {
+      leaveApiFetch('/api/leave/requests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify([splitDocToWrite])
       }).catch(() => {});
     }
 
-    // 3. Persist to Firestore
+    // 3. Persist to Firestore (soft-delete replaced request so offline/other PCs sync cleanly)
     if (docToDelete) {
-      deleteDoc(docRef('leave_requests', docToDelete))
-        .catch(err => console.warn('Firestore leave delete for shift error:', err));
+      softDeleteLeaveRequestsInFirestore([docToDelete]);
     }
     if (splitDocToWrite) {
       setDoc(docRef('leave_requests', (splitDocToWrite as LeaveRequest).id), sanitizeForFirestore(splitDocToWrite))
@@ -1083,7 +1218,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch(`/api/leave/overrides/${overrideKey}`, { method: 'DELETE' })
+    leaveApiFetch(`/api/leave/overrides/${overrideKey}`, { method: 'DELETE' })
       .catch(err => console.warn('Server clear shift override failed:', err));
 
     deleteDoc(docRef('leave_config', `override_${overrideKey}`))
@@ -1093,22 +1228,20 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   // --- Leave Requests (Approvals & Status) ---
   const handleUpdateLeaveStatus = async (requestId: string, newStatus: LeaveStatus, note?: string) => {
     if (!requestId || typeof requestId !== 'string') return;
+    const now = new Date().toISOString();
     const existing = leaveRequests.find(r => r.id === requestId);
-    const updated: LeaveRequest = existing
+    const updated = existing
       ? {
           ...existing,
           status: newStatus,
-          ...(note !== undefined ? { note } : {})
+          ...(note !== undefined ? { note } : {}),
+          updated_at: now
         }
       : {
           id: requestId,
-          staff_id: '',
-          date: '',
-          slot: 'HELE_DAG',
-          units: 1,
-          type: 'regulier',
           status: newStatus,
-          ...(note !== undefined ? { note } : {})
+          ...(note !== undefined ? { note } : {}),
+          updated_at: now
         };
 
     setLeaveRequests(prev => {
@@ -1117,19 +1250,22 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
           return {
             ...r,
             status: newStatus,
-            ...(note !== undefined ? { note } : {})
+            ...(note !== undefined ? { note } : {}),
+            updated_at: now
           };
         }
         return r;
       });
       try {
-        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), JSON.stringify(next));
+        const json = JSON.stringify(next);
+        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), json);
+        localStorage.setItem('derm_leave_requests_store', json);
       } catch (e) {}
       return next;
     });
 
-    // Server-backed persistence
-    fetch('/api/leave/requests', {
+    // Server-backed persistence (when backend exists)
+    leaveApiFetch('/api/leave/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify([updated])
@@ -1140,7 +1276,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
         // ALWAYS write the complete sanitized document so staff_id, date, slot etc. are never lost!
         await setDoc(docRef('leave_requests', requestId), sanitizeForFirestore(updated), { merge: true });
       } else {
-        const payload: Record<string, any> = { status: newStatus };
+        const payload: Record<string, any> = { status: newStatus, updated_at: now };
         if (note !== undefined) {
           payload.note = note;
         }
@@ -1152,20 +1288,23 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   };
 
   const handleUpdateLeaveNote = async (requestId: string, note: string) => {
+    const now = new Date().toISOString();
     const existing = leaveRequests.find(r => r.id === requestId);
-    const updated: LeaveRequest = existing
-      ? { ...existing, note }
-      : { id: requestId, staff_id: '', date: '', slot: 'HELE_DAG', units: 1, type: 'regulier', status: 'aangevraagd', note };
+    const updated = existing
+      ? { ...existing, note, updated_at: now }
+      : { id: requestId, note, updated_at: now };
 
     setLeaveRequests(prev => {
-      const next = prev.map(r => (r.id === requestId ? { ...r, note } : r));
+      const next = prev.map(r => (r.id === requestId ? { ...r, note, updated_at: now } : r));
       try {
-        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), JSON.stringify(next));
+        const json = JSON.stringify(next);
+        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), json);
+        localStorage.setItem('derm_leave_requests_store', json);
       } catch (e) {}
       return next;
     });
 
-    fetch('/api/leave/requests', {
+    leaveApiFetch('/api/leave/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify([updated])
@@ -1175,7 +1314,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       if (existing) {
         await setDoc(docRef('leave_requests', requestId), sanitizeForFirestore(updated), { merge: true });
       } else {
-        await updateDoc(docRef('leave_requests', requestId), { note });
+        await updateDoc(docRef('leave_requests', requestId), { note, updated_at: now });
       }
     } catch (err) {
       console.warn('Firestore update leave note failed, updated locally:', err);
@@ -1197,15 +1336,10 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    fetch(`/api/leave/requests/${requestId}`, { method: 'DELETE' })
+    leaveApiFetch(`/api/leave/requests/${requestId}`, { method: 'DELETE' })
       .catch(err => console.warn('Server delete leave request failed:', err));
 
-    try {
-      await deleteDoc(doc(db, 'test_leave_requests', requestId));
-      await deleteDoc(doc(db, 'leave_requests', requestId));
-    } catch (err) {
-      console.warn('Firestore delete leave request failed, updated locally:', err);
-    }
+    softDeleteLeaveRequestsInFirestore([requestId]);
   };
 
   const handleBatchApproveAllPending = async (targetRequestIds?: string[]) => {
@@ -1220,9 +1354,11 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
 
     if (pendingToApprove.length === 0) return;
 
+    const now = new Date().toISOString();
     const approvedList: LeaveRequest[] = pendingToApprove.map(r => ({
       ...r,
-      status: 'goedgekeurd' as LeaveStatus
+      status: 'goedgekeurd' as LeaveStatus,
+      updated_at: now
     }));
 
     const approvedIdSet = new Set(approvedList.map(r => r.id));
@@ -1231,18 +1367,20 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
     setLeaveRequests(prev => {
       const next = prev.map(r => {
         if (approvedIdSet.has(r.id)) {
-          return { ...r, status: 'goedgekeurd' as LeaveStatus };
+          return { ...r, status: 'goedgekeurd' as LeaveStatus, updated_at: now };
         }
         return r;
       });
       try {
-        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), JSON.stringify(next));
+        const json = JSON.stringify(next);
+        localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), json);
+        localStorage.setItem('derm_leave_requests_store', json);
       } catch (e) {}
       return next;
     });
 
-    // Server-backed persistence
-    fetch('/api/leave/requests', {
+    // Server-backed persistence (when backend exists)
+    leaveApiFetch('/api/leave/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(approvedList)
@@ -1279,7 +1417,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       } catch (e) {
         console.warn('Could not save updated staff to localStorage', e);
       }
-      fetch('/api/leave/staff', {
+      leaveApiFetch('/api/leave/staff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(next)
@@ -1295,7 +1433,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
         if (key.startsWith(`${staffId}_`)) {
           delete next[key];
           changed = true;
-          fetch(`/api/leave/overrides/${key}`, { method: 'DELETE' }).catch(() => {});
+          leaveApiFetch(`/api/leave/overrides/${key}`, { method: 'DELETE' }).catch(() => {});
         }
       });
       if (changed) {
@@ -1330,7 +1468,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       try {
         localStorage.setItem(getEnvStorageKey('derm_leave_staff_store'), JSON.stringify(next));
       } catch (e) {}
-      fetch('/api/leave/staff', {
+      leaveApiFetch('/api/leave/staff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(next)
@@ -1362,7 +1500,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       try {
         localStorage.setItem(getEnvStorageKey('derm_leave_staff_store'), JSON.stringify(next));
       } catch (e) {}
-      fetch('/api/leave/staff', {
+      leaveApiFetch('/api/leave/staff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(next)
@@ -1388,35 +1526,25 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
 
   // --- CASCADE DELETE ---
   const handleCascadeDeleteStaffMember = async (staffId: string) => {
-    fetch('/api/leave/staff', {
+    leaveApiFetch('/api/leave/staff', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(staffList.filter(s => s.id !== staffId))
     }).catch(() => {});
 
-    const batch = writeBatch(db);
+    const refsToDelete: DocumentReference[] = [
+      docRef('leave_staff', staffId),
+      docRef('staff', staffId)
+    ];
 
-    // 1. Delete leave_staff doc AND staff doc
-    batch.delete(docRef('leave_staff', staffId));
-    batch.delete(docRef('staff', staffId));
+    const [reqSnap, comSnap] = await Promise.all([
+      getDocs(query(col('leave_requests'), where('staff_id', '==', staffId))),
+      getDocs(query(col('leave_comments'), where('author_id', '==', staffId)))
+    ]);
+    reqSnap.forEach(d => refsToDelete.push(d.ref));
+    comSnap.forEach(d => refsToDelete.push(d.ref));
 
-    // 2. Delete all leave requests for this staff
-    const reqSnap = await getDocs(
-      query(col('leave_requests'), where('staff_id', '==', staffId))
-    );
-    reqSnap.forEach(d => {
-      batch.delete(d.ref);
-    });
-
-    // 3. Delete all comments authored by this staff
-    const comSnap = await getDocs(
-      query(col('leave_comments'), where('author_id', '==', staffId))
-    );
-    comSnap.forEach(d => {
-      batch.delete(d.ref);
-    });
-
-    await batch.commit();
+    await commitBatchedDeletes(refsToDelete);
 
     if (activeStaffList && onUpdateStaff) {
       onUpdateStaff(activeStaffList.filter(s => s.id !== staffId));
@@ -1452,21 +1580,23 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
           lastBackupStatus: 'Success',
           lastBackupMessage: `Backup direct bijgewerkt om ${formatBelgianTimeHM(new Date())}.`
         }));
-        // Also inform backend
-        await fetch('/api/leave/trigger-sheets-backup', {
+        // Also inform backend if available
+        await leaveApiFetch('/api/leave/trigger-sheets-backup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ spreadsheetId: result.spreadsheetId, accessToken: token })
         }).catch(() => {});
       } else {
-        // Backend relay fallback
-        const res = await fetch('/api/leave/trigger-sheets-backup', {
+        // Backend relay fallback (only when backend server exists)
+        const res = await leaveApiFetch('/api/leave/trigger-sheets-backup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({})
         });
 
-        if (res.ok) {
+        if (!res) {
+          setBackupFeedback('Koppel eerst Google Sheets via Instellingen om een backup te maken.');
+        } else if (res.ok) {
           setBackupFeedback('Google Sheets backup succesvol gesynchroniseerd!');
           fetchBackupStatus();
         } else {
@@ -1482,34 +1612,94 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
     }
   };
 
+  // --- On-demand load of older leave history (years prior to rolling window) ---
+  const handleLoadOlderLeaveHistory = async () => {
+    if (isLoadingFullLeaveHistory || hasFullLeaveHistory) return;
+    setIsLoadingFullLeaveHistory(true);
+    try {
+      const olderSnap = await getDocs(
+        query(col('leave_requests'), where('date', '<', leaveHistoryCutoffDate))
+      );
+      const deletedIds = getDeletedLeaveIds();
+      const olderList: LeaveRequest[] = [];
+      olderSnap.forEach(d => {
+        const data = d.data() as Partial<LeaveRequest> & { deleted?: boolean };
+        if (data?.deleted === true) {
+          deletedRequestIdsRef.current.add(d.id);
+          return;
+        }
+        if (
+          isDummyLeaveRequest(data) ||
+          !data.staff_id ||
+          !data.date ||
+          deletedIds.has(d.id) ||
+          deletedRequestIdsRef.current.has(d.id)
+        ) {
+          return;
+        }
+        olderList.push({ ...data, id: d.id } as LeaveRequest);
+      });
+
+      fullLeaveHistoryRef.current = olderList;
+      setHasFullLeaveHistory(true);
+      setLeaveRequests(prev => {
+        const map = new Map<string, LeaveRequest>();
+        olderList.forEach(item => map.set(item.id, item));
+        prev.forEach(item => map.set(item.id, item));
+        return Array.from(map.values());
+      });
+
+      setBackupFeedback(
+        olderList.length > 0
+          ? `${olderList.length} oudere verlofaanvragen (vóór ${currentBelgianYear - 1}) geladen.`
+          : `Geen oudere verlofaanvragen vóór ${currentBelgianYear - 1} gevonden.`
+      );
+      setTimeout(() => setBackupFeedback(null), 4000);
+    } catch (err) {
+      console.warn('Fout bij laden van oudere verlofjaren:', err);
+      setBackupFeedback('Kon oudere verlofjaren niet laden.');
+      setTimeout(() => setBackupFeedback(null), 4000);
+    } finally {
+      setIsLoadingFullLeaveHistory(false);
+    }
+  };
+
   // --- Restore Leave Requests from Backup (Protected by PIN in BackupRestoreModal) ---
   const handleRestoreLeaveRequests = async (restored: LeaveRequest[]) => {
+    const normalizedRestored = restored.map(r => {
+      const clean: LeaveRequest = { ...r, deleted: false };
+      delete clean.deletedAt;
+      return clean;
+    });
+
     // 1. Optimistic update
-    setLeaveRequests(restored);
+    setLeaveRequests(normalizedRestored);
     try {
-      localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), JSON.stringify(restored));
+      const json = JSON.stringify(normalizedRestored);
+      localStorage.setItem(getEnvStorageKey('derm_leave_requests_store'), json);
+      localStorage.setItem('derm_leave_requests_store', json);
+      normalizedRestored.forEach(r => {
+        unmarkDeletedLeaveId(r.id);
+        deletedRequestIdsRef.current.delete(r.id);
+      });
     } catch (e) {}
 
-    // Server-backed persistence
-    fetch('/api/leave/requests', {
+    // Server-backed persistence (when backend exists)
+    leaveApiFetch('/api/leave/requests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(restored)
+      body: JSON.stringify(normalizedRestored)
     }).catch(err => console.warn('Server restore requests failed:', err));
 
-    // 2. Overwrite in Firestore
+    // 2. Overwrite in Firestore safely in chunks <= 400
     try {
       const snap = await getDocs(col('leave_requests'));
-      const batch = writeBatch(db);
-      snap.forEach(d => {
-        batch.delete(d.ref);
+      const deleteRefs = snap.docs.map(d => d.ref);
+      await commitBatchedDeletes(deleteRefs);
+      await commitBatchedOps(normalizedRestored, (batch, item) => {
+        batch.set(docRef('leave_requests', item.id), sanitizeForFirestore(item));
       });
-      restored.forEach(item => {
-        const ref = docRef('leave_requests', item.id);
-        batch.set(ref, sanitizeForFirestore(item));
-      });
-      await batch.commit();
-      setBackupFeedback(`Succesvol overgestapt: ${restored.length} verlofaanvragen hersteld.`);
+      setBackupFeedback(`Succesvol overgestapt: ${normalizedRestored.length} verlofaanvragen hersteld.`);
     } catch (err: any) {
       console.error('Fout bij herstellen verlofaanvragen:', err);
       throw err;
@@ -1611,6 +1801,19 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
               {backupFeedback}
             </span>
+          )}
+
+          {!hasFullLeaveHistory && (
+            <button
+              type="button"
+              onClick={handleLoadOlderLeaveHistory}
+              disabled={isLoadingFullLeaveHistory}
+              className="px-2.5 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-2xs shrink-0 disabled:opacity-50"
+              title={`Standaard worden aanvragen vanaf ${currentBelgianYear - 1} live geladen. Klik om ook oudere jaren op te halen.`}
+            >
+              <History className={`w-3.5 h-3.5 text-slate-500 ${isLoadingFullLeaveHistory ? 'animate-spin' : ''}`} />
+              <span>{isLoadingFullLeaveHistory ? 'Laden...' : 'Laad oudere jaren'}</span>
+            </button>
           )}
 
           <button

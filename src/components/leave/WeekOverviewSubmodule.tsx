@@ -23,6 +23,7 @@ import {
   getBelgianHoliday
 } from '../../services/leaveService';
 import { LeaveApprovalSubmodule } from './LeaveApprovalSubmodule';
+import { getBelgianDateString } from '../../services/belgianTime';
 import {
   ChevronLeft,
   ChevronRight,
@@ -901,7 +902,7 @@ export const WeekOverviewSubmodule: React.FC<WeekOverviewSubmoduleProps> = ({
             <label className="text-slate-500 font-bold">Datum:</label>
             <input
               type="date"
-              value={currentDate.toISOString().slice(0, 10)}
+              value={getBelgianDateString(currentDate)}
               onChange={handleDatePick}
               className="p-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer focus:outline-none focus:ring-1 focus:ring-indigo-500"
             />
@@ -1353,15 +1354,33 @@ export const WeekOverviewSubmodule: React.FC<WeekOverviewSubmoduleProps> = ({
                     </>
                   ) : activeQuickSlot.currentLeave.type === 'gecompenseerd' ? (
                     <>
-                      {/* Notice: Approvals can only be made via the checkmark in the grid */}
-                      {/* Notice: Approvals can only be made in the approval tab */}
-                      {activeQuickSlot.currentLeave.status === 'aangevraagd' && (
-                        <div className="p-3 bg-amber-50/90 border border-amber-200/90 rounded-xl flex items-center gap-2.5 text-xs text-amber-900">
-                          <Info className="w-4 h-4 text-amber-700 shrink-0" />
-                          <span>
-                            <strong>Beoordelen:</strong> Goedkeuren en afkeuren kan enkel in het tabblad <strong>'Verlof Goedkeuren'</strong>.
-                          </span>
-                        </div>
+                      {/* Direct approve button if in aangevraagd status */}
+                      {activeQuickSlot.currentLeave.status === 'aangevraagd' && onUpdateLeaveStatus && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!activeQuickSlot?.currentLeave) return;
+                            const reqId = activeQuickSlot.currentLeave.id;
+                            setActiveQuickSlot(null);
+                            onUpdateLeaveStatus(reqId, 'goedgekeurd');
+                          }}
+                          className="w-full p-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 hover:border-emerald-500 text-emerald-950 flex items-center justify-between transition cursor-pointer group shadow-2xs mb-2"
+                        >
+                          <div className="flex items-center gap-3">
+                            <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-bold shrink-0 shadow-2xs">
+                              <Check className="w-4 h-4 stroke-[3]" />
+                            </div>
+                            <div className="text-left">
+                              <span className="font-extrabold text-xs block text-emerald-950">
+                                Compensatiedag Goedkeuren (✓)
+                              </span>
+                              <span className="text-[11px] text-emerald-700/80">
+                                Keur deze gecompenseerde werkdag direct goed (-0.5 teller)
+                              </span>
+                            </div>
+                          </div>
+                          <span className="text-xs font-bold text-emerald-700 shrink-0">Goedkeuren →</span>
+                        </button>
                       )}
 
                       {/* Cancel / Withdraw Gecompenseerde Werkdag */}
@@ -1391,14 +1410,33 @@ export const WeekOverviewSubmodule: React.FC<WeekOverviewSubmoduleProps> = ({
                   ) : (
                     /* Normal Leave (Regulier or Verplicht) */
                     <>
-                      {/* Notice: Approvals only in approval tab */}
-                      {activeQuickSlot.currentLeave.status === 'aangevraagd' && (
-                        <div className="p-3 bg-amber-50/90 border border-amber-200/90 rounded-xl flex items-center gap-2.5 text-xs text-amber-900">
-                          <Info className="w-4 h-4 text-amber-700 shrink-0" />
-                          <span>
-                            <strong>Beoordelen:</strong> Goedkeuren en afkeuren kan enkel in het tabblad <strong>'Verlof Goedkeuren'</strong>.
-                          </span>
-                        </div>
+                      {/* Direct approve button if in aangevraagd status */}
+                      {activeQuickSlot.currentLeave.status === 'aangevraagd' && onUpdateLeaveStatus && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!activeQuickSlot?.currentLeave) return;
+                            const reqId = activeQuickSlot.currentLeave.id;
+                            setActiveQuickSlot(null);
+                            onUpdateLeaveStatus(reqId, 'goedgekeurd');
+                          }}
+                          className="w-full p-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 hover:border-emerald-500 text-emerald-950 flex items-center justify-between transition cursor-pointer group shadow-2xs mb-2"
+                        >
+                          <div className="flex items-center gap-3">
+                            <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-bold shrink-0 shadow-2xs">
+                              <Check className="w-4 h-4 stroke-[3]" />
+                            </div>
+                            <div className="text-left">
+                              <span className="font-extrabold text-xs block text-emerald-950">
+                                Verlofaanvraag Direct Goedkeuren (✓)
+                              </span>
+                              <span className="text-[11px] text-emerald-700/80">
+                                Keur deze verlofaanvraag direct goed vanuit het weekoverzicht
+                              </span>
+                            </div>
+                          </div>
+                          <span className="text-xs font-bold text-emerald-700 shrink-0">Goedkeuren →</span>
+                        </button>
                       )}
 
                       {/* Switch to Regulier */}

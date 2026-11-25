@@ -21,6 +21,7 @@ import {
   findMatchingStaff,
   getBelgianHoliday
 } from '../../services/leaveService';
+import { ConfirmModal } from '../ConfirmModal';
 import {
   ChevronLeft,
   ChevronRight,
@@ -525,13 +526,28 @@ export const LeaveApprovalSubmodule: React.FC<LeaveApprovalSubmoduleProps> = ({
     setTimeout(() => setModalFeedback(null), 3000);
   };
 
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    variant: 'danger' | 'warning' | 'info';
+    onConfirm: () => void | Promise<void>;
+  } | null>(null);
+
   const handleDeleteRequestFromModal = () => {
     if (!activeApprovalSlot?.leaveRequest) return;
-    if (!window.confirm('Weet u zeker dat u deze verlofaanvraag wilt verwijderen?')) return;
-
     const reqId = activeApprovalSlot.leaveRequest.id;
-    setActiveApprovalSlot(null);
-    onDeleteRequest(reqId).catch(err => console.warn('Delete leave request error:', err));
+    setConfirmDialog({
+      title: 'Verlofaanvraag verwijderen?',
+      message: 'Weet u zeker dat u deze verlofaanvraag wilt verwijderen?',
+      confirmLabel: 'Verwijderen',
+      variant: 'danger',
+      onConfirm: () => {
+        setConfirmDialog(null);
+        setActiveApprovalSlot(null);
+        onDeleteRequest(reqId).catch(err => console.warn('Delete leave request error:', err));
+      }
+    });
   };
 
   // Day Action Modal submit handlers
@@ -572,23 +588,25 @@ export const LeaveApprovalSubmodule: React.FC<LeaveApprovalSubmoduleProps> = ({
   };
 
   // Batch approve current week
-  const handleApproveAllInCurrentWeek = async () => {
+  const handleApproveAllInCurrentWeek = () => {
     if (weekPendingRequests.length === 0) return;
-    if (
-      !window.confirm(
-        `Wilt u alle ${weekPendingRequests.length} openstaande aanvragen voor Week ${weekInfo.weekNumber} direct goedkeuren?`
-      )
-    ) {
-      return;
-    }
-
-    if (onBatchApproveAllPending) {
-      await onBatchApproveAllPending(weekPendingRequests.map(r => r.id));
-    } else {
-      for (const req of weekPendingRequests) {
-        await onUpdateStatus(req.id, 'goedgekeurd');
+    const pendingSnapshot = [...weekPendingRequests];
+    setConfirmDialog({
+      title: `Alle aanvragen van Week ${weekInfo.weekNumber} goedkeuren?`,
+      message: `Wilt u alle ${pendingSnapshot.length} openstaande aanvragen voor Week ${weekInfo.weekNumber} direct goedkeuren?`,
+      confirmLabel: 'Alles goedkeuren',
+      variant: 'info',
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        if (onBatchApproveAllPending) {
+          await onBatchApproveAllPending(pendingSnapshot.map(r => r.id));
+        } else {
+          for (const req of pendingSnapshot) {
+            await onUpdateStatus(req.id, 'goedgekeurd');
+          }
+        }
       }
-    }
+    });
   };
 
   // Direct one-click approve from the week schedule grid
@@ -1529,9 +1547,16 @@ export const LeaveApprovalSubmodule: React.FC<LeaveApprovalSubmoduleProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                if (window.confirm('Verlofaanvraag verwijderen?')) {
-                                  onDeleteRequest(r.id);
-                                }
+                                setConfirmDialog({
+                                  title: 'Verlofaanvraag verwijderen?',
+                                  message: `Weet u zeker dat u deze verlofaanvraag op ${formatBelgianDate(r.date)} wilt verwijderen?`,
+                                  confirmLabel: 'Verwijderen',
+                                  variant: 'danger',
+                                  onConfirm: () => {
+                                    setConfirmDialog(null);
+                                    onDeleteRequest(r.id);
+                                  }
+                                });
                               }}
                               className="p-1.5 text-slate-400 hover:text-red-600 transition cursor-pointer"
                               title="Verwijderen"
@@ -2372,6 +2397,16 @@ export const LeaveApprovalSubmodule: React.FC<LeaveApprovalSubmoduleProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={!!confirmDialog}
+        title={confirmDialog?.title || ''}
+        message={confirmDialog?.message || ''}
+        confirmLabel={confirmDialog?.confirmLabel}
+        variant={confirmDialog?.variant}
+        onConfirm={() => { confirmDialog?.onConfirm(); }}
+        onCancel={() => setConfirmDialog(null)}
+      />
     </div>
   );
 };

@@ -5,6 +5,7 @@
 
 import { StaffMember, LeaveRequest, LeaveSlot, LeaveType, LeaveStatus } from '../types';
 import { calculateCompulsoryLeaveCounter, getStaffWeeklyScheduledSlots } from './leaveService';
+import { getBelgianDateString } from './belgianTime';
 
 export const getDutchWeekdayName = (dateStr: string): string => {
   if (!dateStr) return '-';
@@ -450,7 +451,7 @@ export const downloadLeaveCsv = (
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  const dateStr = new Date().toISOString().slice(0, 10);
+  const dateStr = getBelgianDateString();
   a.href = url;
   a.download = `Verlofplanning_Chronologisch_${dateStr}.csv`;
   document.body.appendChild(a);

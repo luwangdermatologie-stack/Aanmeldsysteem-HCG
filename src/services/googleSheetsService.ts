@@ -12,7 +12,7 @@ import {
 } from 'firebase/auth';
 import { auth } from '../firebase';
 import { Timesheet, ActiveStaff } from '../types';
-import { formatBelgianTimeHM } from './belgianTime';
+import { formatBelgianTimeHM, getBelgianDateString } from './belgianTime';
 
 export const GOOGLE_WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
@@ -478,7 +478,7 @@ export const backupTimesheetsToGoogleSheets = async (
     if (item.lastDate === '-' || date > item.lastDate) {
       item.lastDate = date;
     }
-    if (!isOut && date === new Date().toISOString().slice(0, 10)) {
+    if (!isOut && date === getBelgianDateString()) {
       item.isCurrentlyIn = true;
     }
   });
