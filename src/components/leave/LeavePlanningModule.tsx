@@ -151,6 +151,9 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   const [hasFullLeaveHistory, setHasFullLeaveHistory] = useState(false);
   const [isLoadingFullLeaveHistory, setIsLoadingFullLeaveHistory] = useState(false);
   const fullLeaveHistoryRef = useRef<LeaveRequest[]>([]);
+  const firestoreStaffLoadedRef = useRef(false);
+  const firestoreOverridesLoadedRef = useRef(false);
+  const staffListRef = useRef<StaffMember[]>([]);
 
   // Soft-delete leave requests strictly in the active environment collection (never cross-env)
   const softDeleteLeaveRequestsInFirestore = (ids: Iterable<string>) => {
@@ -282,6 +285,8 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
     const handleEnvChange = (e: any) => {
       const newEnv = e.detail?.environment || getDetectedEnvironment();
       fullLeaveHistoryRef.current = [];
+      firestoreStaffLoadedRef.current = false;
+      firestoreOverridesLoadedRef.current = false;
       setHasFullLeaveHistory(false);
       setCurrentEnv(newEnv);
     };
@@ -311,15 +316,15 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
         }
         const deletedIds = getDeletedLeaveIds();
 
-        // 1. Staff
-        if (Array.isArray(data.staff) && data.staff.length > 0) {
+        // 1. Staff — Firestore is ALWAYS authoritative for fixed schedules.
+        // Only use server JSON as a cold-start fallback if Firestore hasn't delivered staff yet
+        // and local state is still empty (never overwrite Firestore schedules with stale server JSON).
+        if (!firestoreStaffLoadedRef.current && Array.isArray(data.staff) && data.staff.length > 0) {
           setStaffList(prev => {
-            if (prev.length === 0) return data.staff;
-            const staffMap = new Map(prev.map(s => [s.id, s]));
-            data.staff.forEach((s: StaffMember) => {
-              staffMap.set(s.id, { ...(staffMap.get(s.id) || {}), ...s });
-            });
-            return Array.from(staffMap.values());
+            if (firestoreStaffLoadedRef.current || prev.length > 0) return prev;
+            const filtered = data.staff.filter((s: StaffMember) => !isDummyPersonnel(s.id, s.name));
+            staffListRef.current = filtered;
+            return filtered;
           });
         }
 
@@ -361,9 +366,12 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
           });
         }
 
-        // 3. Overrides
-        if (data.overrides && typeof data.overrides === 'object') {
-          setShiftOverrides(prev => ({ ...prev, ...data.overrides }));
+        // 3. Overrides — Only apply as cold-start fallback before Firestore leave_config loads
+        if (!firestoreOverridesLoadedRef.current && data.overrides && typeof data.overrides === 'object') {
+          setShiftOverrides(prev => {
+            if (firestoreOverridesLoadedRef.current || Object.keys(prev).length > 0) return prev;
+            return { ...data.overrides };
+          });
         }
 
         // 4. Comments
@@ -401,11 +409,12 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   // 1. FIRESTORE REAL-TIME SUBSCRIPTIONS
   // =========================================================================
   useEffect(() => {
-    // 1. Staff Members
+    // 1. Staff Members (Firestore is the single source of truth for fixed schedules)
     const unsubStaff = onSnapshot(
       col('leave_staff'),
       snapshot => {
         if (!snapshot.empty) {
+          firestoreStaffLoadedRef.current = true;
           const list: StaffMember[] = [];
           snapshot.forEach(d => {
             const data = d.data() as StaffMember;
@@ -418,10 +427,19 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
             if (a.role !== b.role) return a.role === 'arts' ? -1 : 1;
             return a.name.localeCompare(b.name);
           });
+          staffListRef.current = list;
           setStaffList(list);
           try {
             localStorage.setItem(getEnvStorageKey('derm_leave_staff_store'), JSON.stringify(list));
           } catch (e) {}
+          // Keep optional backend JSON mirror in sync with authoritative Firestore server data
+          if (!snapshot.metadata.fromCache) {
+            leaveApiFetch('/api/leave/staff', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(list)
+            }).catch(() => {});
+          }
         }
         setIsLoading(false);
       },
@@ -553,25 +571,22 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
     const unsubOverrides = onSnapshot(
       col('leave_config'),
       snapshot => {
-        if (!snapshot.empty) {
-          const overrides: Record<string, 'dienst' | 'vrij'> = {};
-          snapshot.forEach(d => {
-            if (d.id.startsWith('override_')) {
-              const key = d.id.replace('override_', '');
-              const data = d.data();
-              if (data?.status === 'dienst' || data?.status === 'vrij') {
-                overrides[key] = data.status;
-              }
+        firestoreOverridesLoadedRef.current = true;
+        const overrides: Record<string, 'dienst' | 'vrij'> = {};
+        snapshot.forEach(d => {
+          if (d.id.startsWith('override_')) {
+            const key = d.id.replace('override_', '');
+            const data = d.data();
+            if (data?.status === 'dienst' || data?.status === 'vrij') {
+              overrides[key] = data.status;
             }
-          });
-          setShiftOverrides(prev => {
-            const merged = { ...prev, ...overrides };
-            try {
-              localStorage.setItem(getEnvStorageKey('derm_shift_overrides_store'), JSON.stringify(merged));
-            } catch (e) {}
-            return merged;
-          });
-        }
+          }
+        });
+        // Replace with authoritative Firestore state so deleted overrides never resurrect after a reload
+        setShiftOverrides(overrides);
+        try {
+          localStorage.setItem(getEnvStorageKey('derm_shift_overrides_store'), JSON.stringify(overrides));
+        } catch (e) {}
       },
       err => {
         console.warn('Firestore leave_config overrides listener:', err);
@@ -1409,9 +1424,15 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
 
   // --- Staff & Schedule ---
   const handleUpdateStaffSchedule = async (staffId: string, newSchedule: WeeklySchedule) => {
+    const cleanSchedule = sanitizeForFirestore(newSchedule) as WeeklySchedule;
+    const existingMember =
+      staffListRef.current.find(s => s.id === staffId) ||
+      staffList.find(s => s.id === staffId);
+
     // 1. Direct optimistic update of staffList state for 0ms latency in Weekoverzicht & Verlofschema
     setStaffList(prev => {
-      const next = prev.map(s => (s.id === staffId ? { ...s, schedule: newSchedule } : s));
+      const next = prev.map(s => (s.id === staffId ? { ...s, schedule: cleanSchedule } : s));
+      staffListRef.current = next;
       try {
         localStorage.setItem(getEnvStorageKey('derm_leave_staff_store'), JSON.stringify(next));
       } catch (e) {
@@ -1425,36 +1446,45 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
 
-    // 2. Clear any lingering shiftOverrides for this staff member so the new fixed schedule isn't masked
-    setShiftOverrides(prev => {
-      const next = { ...prev };
-      let changed = false;
-      Object.keys(next).forEach(key => {
-        if (key.startsWith(`${staffId}_`)) {
-          delete next[key];
-          changed = true;
-          leaveApiFetch(`/api/leave/overrides/${key}`, { method: 'DELETE' }).catch(() => {});
+    // 2. Clear any lingering shiftOverrides for this staff member (both locally AND in Firestore)
+    const overrideKeysToDelete = Object.keys(shiftOverrides).filter(key =>
+      key.startsWith(`${staffId}_`)
+    );
+    if (overrideKeysToDelete.length > 0) {
+      setShiftOverrides(prev => {
+        const next = { ...prev };
+        let changed = false;
+        overrideKeysToDelete.forEach(key => {
+          if (key in next) {
+            delete next[key];
+            changed = true;
+          }
+        });
+        if (changed) {
+          try {
+            localStorage.setItem(getEnvStorageKey('derm_shift_overrides_store'), JSON.stringify(next));
+          } catch (e) {
+            console.warn('Could not save cleared shift overrides', e);
+          }
+          return next;
         }
+        return prev;
       });
-      if (changed) {
-        try {
-          localStorage.setItem(getEnvStorageKey('derm_shift_overrides_store'), JSON.stringify(next));
-        } catch (e) {
-          console.warn('Could not save cleared shift overrides', e);
-        }
-        return next;
-      }
-      return prev;
-    });
-
-    // 3. Persist to Firestore
-    try {
-      await updateDoc(docRef('leave_staff', staffId), {
-        schedule: newSchedule
+      overrideKeysToDelete.forEach(key => {
+        leaveApiFetch(`/api/leave/overrides/${key}`, { method: 'DELETE' }).catch(() => {});
       });
-    } catch (err) {
-      console.warn('Firestore updateDoc failed, retained local update:', err);
+      commitBatchedDeletes(
+        overrideKeysToDelete.map(key => docRef('leave_config', `override_${key}`))
+      ).catch(err => console.warn('Firestore override cleanup failed:', err));
     }
+
+    // 3. Persist authoritatively to Firestore using setDoc(..., { merge: true })
+    // Unlike updateDoc, setDoc with merge never silently fails with NOT_FOUND if the doc wasn't created yet.
+    const firestorePayload = existingMember
+      ? sanitizeForFirestore({ ...existingMember, id: staffId, schedule: cleanSchedule })
+      : { id: staffId, schedule: cleanSchedule };
+
+    await setDoc(docRef('leave_staff', staffId), firestorePayload, { merge: true });
   };
 
   const handleAddStaffMember = async (staffData: Omit<StaffMember, 'id'>) => {
@@ -1465,6 +1495,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
     };
     setStaffList(prev => {
       const next = [...prev, newStaff];
+      staffListRef.current = next;
       try {
         localStorage.setItem(getEnvStorageKey('derm_leave_staff_store'), JSON.stringify(next));
       } catch (e) {}
@@ -1476,7 +1507,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
     try {
-      await setDoc(docRef('leave_staff', newId), newStaff);
+      await setDoc(docRef('leave_staff', newId), sanitizeForFirestore(newStaff));
       // Synchronize back to activeStaffList if verpleegkundige/staff
       if (newStaff.role === 'verpleegkundige') {
         const newActive: ActiveStaff = {
@@ -1497,6 +1528,7 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   const handleUpdateStaffMember = async (staffId: string, updates: Partial<StaffMember>) => {
     setStaffList(prev => {
       const next = prev.map(s => (s.id === staffId ? { ...s, ...updates } : s));
+      staffListRef.current = next;
       try {
         localStorage.setItem(getEnvStorageKey('derm_leave_staff_store'), JSON.stringify(next));
       } catch (e) {}
@@ -1508,19 +1540,19 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
       return next;
     });
     try {
-      await updateDoc(docRef('leave_staff', staffId), updates);
+      await setDoc(docRef('leave_staff', staffId), sanitizeForFirestore(updates), { merge: true });
       // Synchronize back to staff collection if name or jobTitle changed
       if (updates.name || updates.jobTitle) {
         const staffUpdates: Partial<ActiveStaff> = {};
         if (updates.name) staffUpdates.name = updates.name;
         if (updates.jobTitle) staffUpdates.role = updates.jobTitle;
-        await updateDoc(docRef('staff', staffId), staffUpdates).catch(() => {});
+        await setDoc(docRef('staff', staffId), sanitizeForFirestore(staffUpdates), { merge: true }).catch(() => {});
         if (activeStaffList && onUpdateStaff) {
           onUpdateStaff(activeStaffList.map(s => s.id === staffId ? { ...s, ...staffUpdates } : s));
         }
       }
     } catch (err) {
-      console.warn('Firestore updateDoc failed, retained local update:', err);
+      console.warn('Firestore setDoc failed, retained local update:', err);
     }
   };
 

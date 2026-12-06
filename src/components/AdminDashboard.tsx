@@ -57,7 +57,8 @@ import {
   AlertTriangle,
   Smartphone,
   QrCode,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Undo2
 } from 'lucide-react';
 import QRCode from 'qrcode';
 
@@ -1635,26 +1636,54 @@ export default function AdminDashboard({
                                   <button
                                     id={`btn-call-patient-${patient.id}`}
                                     onClick={() => onUpdatePatientStatus(patient.id, 'Called')}
-                                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1 px-2.5 rounded text-[10px] shadow-sm transition"
+                                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1 px-2.5 rounded text-[10px] shadow-sm transition cursor-pointer"
                                   >
                                     Roep Binnen
                                   </button>
                                 )}
 
                                 {patient.status === 'Called' && (
-                                  <button
-                                    id={`btn-finish-patient-${patient.id}`}
-                                    onClick={() => onUpdatePatientStatus(patient.id, 'Done')}
-                                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-1 px-2.5 rounded text-[10px] shadow-sm transition"
-                                  >
-                                    Behandeld / Afgewerkt
-                                  </button>
+                                  <>
+                                    <button
+                                      id={`btn-finish-patient-${patient.id}`}
+                                      onClick={() => onUpdatePatientStatus(patient.id, 'Done')}
+                                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-1 px-2.5 rounded text-[10px] shadow-sm transition cursor-pointer"
+                                    >
+                                      Behandeld / Afgewerkt
+                                    </button>
+                                    <button
+                                      id={`btn-return-waiting-${patient.id}`}
+                                      onClick={() => {
+                                        onUpdatePatientStatus(patient.id, 'Waiting');
+                                        showToast(`${patient.firstName} ${patient.lastName} is terug buiten gezet (Wachtend).`, 'info');
+                                      }}
+                                      className="inline-flex items-center gap-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-bold py-1 px-2 rounded text-[10px] transition cursor-pointer"
+                                      title="Zet patiënt terug buiten in de wachtzaal (status terugzetten naar Wachtend)"
+                                    >
+                                      <Undo2 className="h-3 w-3" />
+                                      <span>Terug buiten</span>
+                                    </button>
+                                  </>
                                 )}
 
                                 {patient.status === 'Done' && (
-                                  <span className="text-emerald-600 bg-emerald-50 border border-emerald-250 font-bold px-2 py-1 rounded text-[10px]">
-                                    ✓ Voltooid
-                                  </span>
+                                  <>
+                                    <span className="text-emerald-600 bg-emerald-50 border border-emerald-200 font-bold px-2 py-1 rounded text-[10px]">
+                                      ✓ Voltooid
+                                    </span>
+                                    <button
+                                      id={`btn-revert-done-${patient.id}`}
+                                      onClick={() => {
+                                        onUpdatePatientStatus(patient.id, 'Waiting');
+                                        showToast(`Status van ${patient.firstName} ${patient.lastName} teruggezet naar Wachtend.`, 'info');
+                                      }}
+                                      className="inline-flex items-center gap-1 bg-slate-100 hover:bg-amber-50 text-slate-700 hover:text-amber-800 border border-slate-200 hover:border-amber-300 font-bold py-1 px-2 rounded text-[10px] transition cursor-pointer"
+                                      title="Status terugzetten naar Wachtend (buiten)"
+                                    >
+                                      <Undo2 className="h-3 w-3" />
+                                      <span>Terugzetten</span>
+                                    </button>
+                                  </>
                                 )}
 
                                 <button

@@ -15,9 +15,10 @@ import {
   ActiveStaff,
   Doctor
 } from '../types';
-import { db, col, docRef } from '../firebase';
+import { db, col, docRef, getDetectedEnvironment } from '../firebase';
 import {
-  getDocs,
+  getDocsFromServer,
+  getDocFromServer,
   writeBatch
 } from 'firebase/firestore';
 
@@ -1000,8 +1001,17 @@ export async function syncStaffBetweenConfigAndLeave(
   };
 
   try {
-    // 1. Fetch current leave_staff docs
-    const leaveStaffSnap = await getDocs(col('leave_staff'));
+    // 1. Fetch authoritative leave_staff docs directly from Firestore SERVER.
+    // Never run sync against an empty or stale local cache, otherwise existing custom schedules
+    // could be overwritten with DEFAULT_FULLTIME_SCHEDULE after an app update/reload.
+    let leaveStaffSnap;
+    try {
+      leaveStaffSnap = await getDocsFromServer(col('leave_staff'));
+    } catch (serverErr) {
+      console.warn('[LeaveStaff Sync] Server niet bereikbaar — synchronisatie veilig overgeslagen om bestaande werkschema’s te beschermen.', serverErr);
+      return result;
+    }
+
     const currentLeaveStaff: StaffMember[] = [];
     const purgeBatch = writeBatch(db);
     let purgeCount = 0;
@@ -1047,7 +1057,7 @@ export async function syncStaffBetweenConfigAndLeave(
       );
 
       if (existing) {
-        // Check if update is needed
+        // Check if metadata update is needed (NEVER touch existing.schedule!)
         const needsUpdate =
           existing.name.trim() !== st.name.trim() ||
           existing.jobTitle !== st.role ||
@@ -1057,7 +1067,6 @@ export async function syncStaffBetweenConfigAndLeave(
           batch.set(
             docRef('leave_staff', existing.id),
             {
-              ...existing,
               name: st.name.trim(),
               jobTitle: st.role,
               activeStaffId: st.id
@@ -1071,7 +1080,26 @@ export async function syncStaffBetweenConfigAndLeave(
           batchHasOperations = true;
         }
       } else {
-        // Add new staff member to leave_staff
+        // Double-check directly on server before creating a new doc so we can NEVER overwrite an existing schedule
+        const existingServerDoc = await getDocFromServer(docRef('leave_staff', st.id));
+        if (existingServerDoc.exists()) {
+          const existingData = existingServerDoc.data() as StaffMember;
+          batch.set(
+            docRef('leave_staff', st.id),
+            {
+              name: st.name.trim(),
+              jobTitle: st.role,
+              activeStaffId: st.id
+            },
+            { merge: true }
+          );
+          currentLeaveStaff.push({ ...existingData, id: st.id, name: st.name.trim(), jobTitle: st.role, activeStaffId: st.id });
+          result.updatedInLeave++;
+          batchHasOperations = true;
+          continue;
+        }
+
+        // Add genuinely new staff member to leave_staff
         const isDocRole =
           st.role.toLowerCase().includes('arts') ||
           st.role.toLowerCase().includes('dokter') ||
@@ -1102,29 +1130,56 @@ export async function syncStaffBetweenConfigAndLeave(
       const existing = currentLeaveStaff.find(
         ls => ls.id === dr.id ||
               ls.id === `staff-${dr.id}` ||
+              ls.activeStaffId === dr.id ||
               ls.name.trim().toLowerCase() === normalizedName
       );
 
       if (existing) {
-        if (existing.name.trim() !== dr.name.trim()) {
+        const needsUpdate =
+          existing.name.trim() !== dr.name.trim() ||
+          existing.activeStaffId !== dr.id;
+
+        if (needsUpdate) {
+          // Only patch metadata — NEVER touch existing.schedule!
           batch.set(
             docRef('leave_staff', existing.id),
             {
-              ...existing,
-              name: dr.name.trim()
+              name: dr.name.trim(),
+              activeStaffId: dr.id
             },
             { merge: true }
           );
           existing.name = dr.name.trim();
+          existing.activeStaffId = dr.id;
           result.updatedInLeave++;
           batchHasOperations = true;
         }
       } else {
+        const candidateId = dr.id.startsWith('staff-') ? dr.id : `staff-${dr.id}`;
+        // Double-check directly on server before creating so we NEVER overwrite an existing doctor's schedule
+        const existingServerDoc = await getDocFromServer(docRef('leave_staff', candidateId));
+        if (existingServerDoc.exists()) {
+          const existingData = existingServerDoc.data() as StaffMember;
+          batch.set(
+            docRef('leave_staff', candidateId),
+            {
+              name: dr.name.trim(),
+              activeStaffId: dr.id
+            },
+            { merge: true }
+          );
+          currentLeaveStaff.push({ ...existingData, id: candidateId, name: dr.name.trim(), activeStaffId: dr.id });
+          result.updatedInLeave++;
+          batchHasOperations = true;
+          continue;
+        }
+
         const newDocStaff: StaffMember = {
-          id: dr.id.startsWith('staff-') ? dr.id : `staff-${dr.id}`,
+          id: candidateId,
           name: dr.name.trim(),
           role: 'arts',
           jobTitle: dr.specialty || 'Dermatoloog',
+          activeStaffId: dr.id,
           schedule: JSON.parse(JSON.stringify(DEFAULT_FULLTIME_SCHEDULE)),
           color: STAFF_COLOR_PALETTE[(currentLeaveStaff.length + result.addedToLeave) % STAFF_COLOR_PALETTE.length].hex
         };
@@ -1161,9 +1216,9 @@ export async function syncStaffBetweenConfigAndLeave(
       await batch.commit();
     }
 
-    // Update local cache
+    // Update env-prefixed local cache
     try {
-      localStorage.setItem('derm_leave_staff_store', JSON.stringify(currentLeaveStaff));
+      localStorage.setItem(`${getDetectedEnvironment()}_derm_leave_staff_store`, JSON.stringify(currentLeaveStaff));
     } catch (e) {}
 
     result.totalLeaveStaff = currentLeaveStaff.length;

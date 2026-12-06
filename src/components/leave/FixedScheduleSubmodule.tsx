@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { StaffMember, WeeklySchedule, DayOfWeekKey } from '../../types';
 import { DAYS_OF_WEEK, getStaffWeeklyScheduledSlots } from '../../services/leaveService';
 import {
+  AlertCircle,
   CalendarDays,
   Check,
   LayoutGrid,
@@ -38,19 +39,32 @@ export const FixedScheduleSubmodule: React.FC<FixedScheduleSubmoduleProps> = ({
     return map;
   });
 
+  // Synchronous ref + per-staff save queue so rapid multi-clicks never overwrite each other
+  const schedulesRef = useRef<Record<string, WeeklySchedule>>(schedulesMap);
+  const pendingSavesRef = useRef<Record<string, number>>({});
+  const saveQueueRef = useRef<Record<string, Promise<void>>>({});
+
   // Role filter in matrix view: 'all' | 'arts' | 'verpleegkundige'
   const [roleFilter, setRoleFilter] = useState<'all' | 'arts' | 'verpleegkundige'>('all');
 
-  // Visual save indicator
+  // Visual save / error indicators
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Sync schedules whenever staffList updates from Firestore
+  // Sync schedules whenever staffList updates from Firestore (skip staff with in-flight saves)
   useEffect(() => {
-    const map: Record<string, WeeklySchedule> = {};
-    staffList.forEach(s => {
-      map[s.id] = s.schedule;
+    setSchedulesMap(prev => {
+      const next: Record<string, WeeklySchedule> = {};
+      staffList.forEach(s => {
+        if ((pendingSavesRef.current[s.id] || 0) > 0 && prev[s.id]) {
+          next[s.id] = prev[s.id];
+        } else {
+          next[s.id] = s.schedule;
+        }
+      });
+      schedulesRef.current = next;
+      return next;
     });
-    setSchedulesMap(map);
   }, [staffList]);
 
   // Ensure selectedStaffId is valid
@@ -60,12 +74,62 @@ export const FixedScheduleSubmodule: React.FC<FixedScheduleSubmoduleProps> = ({
     }
   }, [staffList, selectedStaffId]);
 
+  // Serialized Firestore persistence helper per staffId
+  const enqueueScheduleSave = (staff: StaffMember, updatedSchedule: WeeklySchedule, feedbackLabel: string) => {
+    const staffId = staff.id;
+    setSaveError(null);
+
+    // 1. Instant synchronous + React optimistic update
+    schedulesRef.current = {
+      ...schedulesRef.current,
+      [staffId]: updatedSchedule
+    };
+    setSchedulesMap(prev => ({
+      ...prev,
+      [staffId]: updatedSchedule
+    }));
+
+    // 2. Enqueue serialized write to Firestore so rapid clicks commit in exact order
+    pendingSavesRef.current[staffId] = (pendingSavesRef.current[staffId] || 0) + 1;
+    const prevChain = saveQueueRef.current[staffId] || Promise.resolve();
+
+    const nextChain = prevChain
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await onSaveSchedule(staffId, updatedSchedule);
+          setSavedFeedback(feedbackLabel);
+          setTimeout(() => {
+            setSavedFeedback(prev => (prev === feedbackLabel ? null : prev));
+          }, 2500);
+        } catch (err) {
+          console.error('Fout bij opslaan van schema in Firestore:', err);
+          setSaveError(`Opslaan voor ${staff.name} mislukt — controleer internetverbinding en probeer opnieuw.`);
+          // Roll back to confirmed Firestore schedule if no newer clicks are queued
+          if ((pendingSavesRef.current[staffId] || 0) <= 1) {
+            schedulesRef.current = {
+              ...schedulesRef.current,
+              [staffId]: staff.schedule
+            };
+            setSchedulesMap(prev => ({
+              ...prev,
+              [staffId]: staff.schedule
+            }));
+          }
+        } finally {
+          pendingSavesRef.current[staffId] = Math.max(0, (pendingSavesRef.current[staffId] || 1) - 1);
+        }
+      });
+
+    saveQueueRef.current[staffId] = nextChain;
+  };
+
   // Direct 1-click toggle for any staff member, day, and slot (VM / NM)
-  const handleToggleSlot = async (staffId: string, dayKey: DayOfWeekKey, slot: 'vm' | 'nm') => {
+  const handleToggleSlot = (staffId: string, dayKey: DayOfWeekKey, slot: 'vm' | 'nm') => {
     const staff = staffList.find(s => s.id === staffId);
     if (!staff) return;
 
-    const currentSchedule = schedulesMap[staffId] || staff.schedule;
+    const currentSchedule = schedulesRef.current[staffId] || staff.schedule;
     const currentDay = currentSchedule[dayKey] || { vm: false, nm: false };
     const newSlotValue = !currentDay[slot];
 
@@ -77,34 +141,21 @@ export const FixedScheduleSubmodule: React.FC<FixedScheduleSubmoduleProps> = ({
       }
     };
 
-    // 1. Instant optimistic update
-    setSchedulesMap(prev => ({
-      ...prev,
-      [staffId]: updatedSchedule
-    }));
-
-    // 2. Feedback notice
     const slotName = slot.toUpperCase();
     const dayName = DAYS_OF_WEEK.find(d => d.key === dayKey)?.short || dayKey;
-    setSavedFeedback(`${staff.name}: ${dayName} ${slotName} ${newSlotValue ? 'actief' : 'vrij'}`);
-    setTimeout(() => {
-      setSavedFeedback(prev => (prev?.startsWith(staff.name) ? null : prev));
-    }, 2000);
-
-    // 3. Persist to Firestore / backend
-    try {
-      await onSaveSchedule(staffId, updatedSchedule);
-    } catch (err) {
-      console.error('Fout bij opslaan van schema:', err);
-    }
+    enqueueScheduleSave(
+      staff,
+      updatedSchedule,
+      `${staff.name}: ${dayName} ${slotName} ${newSlotValue ? 'actief' : 'vrij'} (opgeslagen)`
+    );
   };
 
   // Quick toggle whole day for single view
-  const handleToggleWholeDay = async (staffId: string, dayKey: DayOfWeekKey) => {
+  const handleToggleWholeDay = (staffId: string, dayKey: DayOfWeekKey) => {
     const staff = staffList.find(s => s.id === staffId);
     if (!staff) return;
 
-    const currentSchedule = schedulesMap[staffId] || staff.schedule;
+    const currentSchedule = schedulesRef.current[staffId] || staff.schedule;
     const currentDay = currentSchedule[dayKey] || { vm: false, nm: false };
     const bothActive = currentDay.vm && currentDay.nm;
 
@@ -116,16 +167,12 @@ export const FixedScheduleSubmodule: React.FC<FixedScheduleSubmoduleProps> = ({
       }
     };
 
-    setSchedulesMap(prev => ({
-      ...prev,
-      [staffId]: updatedSchedule
-    }));
-
-    try {
-      await onSaveSchedule(staffId, updatedSchedule);
-    } catch (err) {
-      console.error('Fout bij opslaan van schema:', err);
-    }
+    const dayName = DAYS_OF_WEEK.find(d => d.key === dayKey)?.short || dayKey;
+    enqueueScheduleSave(
+      staff,
+      updatedSchedule,
+      `${staff.name}: ${dayName} ${!bothActive ? 'hele dag actief' : 'vrij'} (opgeslagen)`
+    );
   };
 
   // Filtered staff list
@@ -158,7 +205,13 @@ export const FixedScheduleSubmodule: React.FC<FixedScheduleSubmoduleProps> = ({
 
         {/* Right side: Auto-save status + View toggles */}
         <div className="flex items-center gap-2">
-          {savedFeedback && (
+          {saveError && (
+            <span className="text-[11px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded-md border border-rose-200 flex items-center gap-1 animate-in fade-in">
+              <AlertCircle className="w-3 h-3 shrink-0" />
+              {saveError}
+            </span>
+          )}
+          {!saveError && savedFeedback && (
             <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200 flex items-center gap-1 animate-in fade-in">
               <Check className="w-3 h-3" />
               {savedFeedback}

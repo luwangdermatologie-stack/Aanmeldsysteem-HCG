@@ -513,26 +513,29 @@ export default function App() {
           try {
             let leaveStaffList: StaffMember[] = [];
             let leaveRequestsList: LeaveRequest[] = [];
+            // Prefer authoritative Firestore leave data first; only fall back to local backend JSON if Firestore returned empty
             try {
-              if (await hasBackendApi()) {
-                const res = await fetch('/api/leave/data');
-                if (res.ok) {
-                  const srv = await res.json();
-                  if (srv) {
-                    leaveStaffList = Array.isArray(srv.staff) ? srv.staff : [];
-                    leaveRequestsList = Array.isArray(srv.requests) ? srv.requests : [];
-                  }
-                }
-              }
-            } catch {}
-
-            if (leaveStaffList.length === 0 && leaveRequestsList.length === 0) {
               const [leaveStaffSnap, leaveReqSnap] = await Promise.all([
                 getDocs(col('leave_staff')),
                 getDocs(col('leave_requests'))
               ]);
-              leaveStaffSnap.forEach(d => leaveStaffList.push(d.data() as StaffMember));
-              leaveReqSnap.forEach(d => leaveRequestsList.push(d.data() as LeaveRequest));
+              leaveStaffSnap.forEach(d => leaveStaffList.push({ ...(d.data() as StaffMember), id: d.id }));
+              leaveReqSnap.forEach(d => leaveRequestsList.push({ ...(d.data() as LeaveRequest), id: d.id }));
+            } catch {}
+
+            if (leaveStaffList.length === 0 && leaveRequestsList.length === 0) {
+              try {
+                if (await hasBackendApi()) {
+                  const res = await fetch('/api/leave/data');
+                  if (res.ok) {
+                    const srv = await res.json();
+                    if (srv) {
+                      leaveStaffList = Array.isArray(srv.staff) ? srv.staff : [];
+                      leaveRequestsList = Array.isArray(srv.requests) ? srv.requests : [];
+                    }
+                  }
+                }
+              } catch {}
             }
             leaveCount = leaveRequestsList.length;
 
@@ -943,8 +946,13 @@ export default function App() {
     };
   }, [syncServerTimesheetsNow]);
 
+  // Track whether doctors and staff snapshots have been confirmed by Firestore server
+  const [doctorsServerLoaded, setDoctorsServerLoaded] = useState(false);
+  const [staffServerLoaded, setStaffServerLoaded] = useState(false);
+
   // Sync Doctors
   useEffect(() => {
+    setDoctorsServerLoaded(false);
     const unsubscribe = onSnapshot(col('doctors'), (snapshot) => {
       const doctorsList: Doctor[] = [];
       snapshot.forEach((doc) => {
@@ -962,6 +970,9 @@ export default function App() {
       // Keep doctors in order or sort by id
       doctorsList.sort((a, b) => a.id.localeCompare(b.id));
       setDoctors(doctorsList);
+      if (!snapshot.metadata.fromCache) {
+        setDoctorsServerLoaded(true);
+      }
       try {
         localStorage.setItem(`derm_doctors_store_${currentEnv}`, JSON.stringify(doctorsList));
       } catch (e) {
@@ -978,6 +989,7 @@ export default function App() {
 
   // Sync Staff
   useEffect(() => {
+    setStaffServerLoaded(false);
     const unsubscribe = onSnapshot(col('staff'), (snapshot) => {
       const staffList: ActiveStaff[] = [];
       snapshot.forEach((doc) => {
@@ -993,6 +1005,9 @@ export default function App() {
       });
       staffList.sort((a, b) => a.id.localeCompare(b.id));
       setStaff(staffList);
+      if (!snapshot.metadata.fromCache) {
+        setStaffServerLoaded(true);
+      }
       try {
         localStorage.setItem(`derm_staff_store_${currentEnv}`, JSON.stringify(staffList));
       } catch (e) {
@@ -1007,11 +1022,20 @@ export default function App() {
     return () => unsubscribe();
   }, [currentEnv]);
 
-  // Automatic Staff Synchronization between Configuratie & Reset and Verlofplanning (throttled to max once per 24h per device to save Firestore reads)
-  const initialSyncTriggeredRef = useRef(false);
+  // Automatic Staff Synchronization between Configuratie & Reset and Verlofplanning
+  // Only runs AFTER both doctors and staff are confirmed by Firestore server (never from stale localStorage on update reload)
+  const initialSyncTriggeredEnvRef = useRef<string | null>(null);
   useEffect(() => {
-    if (initialSyncTriggeredRef.current || staff.length === 0 || doctors.length === 0) return;
-    initialSyncTriggeredRef.current = true;
+    if (
+      initialSyncTriggeredEnvRef.current === currentEnv ||
+      !doctorsServerLoaded ||
+      !staffServerLoaded ||
+      staff.length === 0 ||
+      doctors.length === 0
+    ) {
+      return;
+    }
+    initialSyncTriggeredEnvRef.current = currentEnv;
 
     try {
       const syncKey = `hcg_last_staff_sync_${currentEnv}`;
@@ -1025,7 +1049,7 @@ export default function App() {
     syncStaffBetweenConfigAndLeave(staff, doctors).catch(err => {
       console.warn("Background initial sync staff warning:", err);
     });
-  }, [staff, doctors, currentEnv]);
+  }, [staff, doctors, doctorsServerLoaded, staffServerLoaded, currentEnv]);
 
   // Sync Config
   useEffect(() => {
