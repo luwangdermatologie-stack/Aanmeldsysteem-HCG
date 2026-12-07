@@ -6,25 +6,55 @@ export function useAutoUpdate() {
   const lastInteractionRef = useRef<number>(Date.now());
   const baselineVersionRef = useRef<string | null>(null);
   const lastCheckAtRef = useRef<number>(0);
+  const isReloadingRef = useRef<boolean>(false);
 
   const reloadApp = useCallback(async () => {
+    if (isReloadingRef.current) return;
+    isReloadingRef.current = true;
+
+    const forceCleanReload = async () => {
+      try {
+        if ('serviceWorker' in navigator) {
+          const registrations = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(registrations.map(reg => reg.unregister().catch(() => {})));
+        }
+        if ('caches' in window) {
+          const cacheKeys = await caches.keys();
+          await Promise.all(cacheKeys.map(k => caches.delete(k).catch(() => {})));
+        }
+      } catch (e) {
+        console.warn('Cache clear error during reload:', e);
+      }
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('_hcg_r', String(Date.now()));
+        window.location.replace(url.toString());
+      } catch {
+        window.location.reload();
+      }
+    };
+
     try {
+      // 1. If a waiting Service Worker is ready, let Workbox activate & reload atomically
       const applySw = (window as any).__hcgApplySwUpdate;
       if (typeof applySw === 'function') {
-        await applySw();
+        const fallbackTimer = setTimeout(() => {
+          forceCleanReload();
+        }, 2500);
+        try {
+          await applySw();
+        } catch {
+          clearTimeout(fallbackTimer);
+          await forceCleanReload();
+        }
+        return;
       }
-      if ('serviceWorker' in navigator) {
-        const registrations = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(registrations.map(reg => reg.update().catch(() => {})));
-      }
-      if ('caches' in window) {
-        const cacheKeys = await caches.keys();
-        await Promise.all(cacheKeys.map(k => caches.delete(k)));
-      }
-    } catch (e) {
-      console.warn('Cache clear error during reload:', e);
+
+      // 2. Otherwise check if an updated SW is available, and fall back to a clean unregister + cache-bust reload
+      await forceCleanReload();
+    } catch {
+      window.location.reload();
     }
-    window.location.reload();
   }, []);
 
   useEffect(() => {

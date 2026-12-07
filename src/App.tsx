@@ -154,9 +154,11 @@ export default function App() {
       const env = getDetectedEnvironment();
       const cached = localStorage.getItem(`derm_patients_store_${env}`) || localStorage.getItem('derm_patients_store');
       if (cached) {
-        const list: Patient[] = JSON.parse(cached);
-        // Automatically start with an empty waiting list on a new day by filtering out prior dates
-        return list.filter(p => p && p.arrivalDate === todayStr);
+        const list = JSON.parse(cached);
+        if (Array.isArray(list)) {
+          // Automatically start with an empty waiting list on a new day by filtering out prior dates
+          return list.filter((p: Patient) => p && p.arrivalDate === todayStr);
+        }
       }
     } catch {
       return [];
@@ -167,19 +169,27 @@ export default function App() {
     try {
       const env = getDetectedEnvironment();
       const cached = localStorage.getItem(`derm_doctors_store_${env}`) || localStorage.getItem('derm_doctors_store');
-      return cached ? JSON.parse(cached) : [];
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) return parsed.filter((d: Doctor) => d && typeof d === 'object' && !!d.id);
+      }
     } catch {
       return [];
     }
+    return [];
   });
   const [staff, setStaff] = useState<ActiveStaff[]>(() => {
     try {
       const env = getDetectedEnvironment();
       const cached = localStorage.getItem(`derm_staff_store_${env}`) || localStorage.getItem('derm_staff_store');
-      return cached ? JSON.parse(cached) : [];
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) return parsed.filter((s: ActiveStaff) => s && typeof s === 'object' && !!s.id);
+      }
     } catch {
       return [];
     }
+    return [];
   });
   const [timesheets, setTimesheets] = useState<Timesheet[]>(() => {
     try {
@@ -187,8 +197,10 @@ export default function App() {
       const env = getDetectedEnvironment();
       const cached = localStorage.getItem(`derm_timesheets_store_${env}`) || localStorage.getItem('derm_timesheets_store');
       if (cached) {
-        const list: Timesheet[] = JSON.parse(cached);
-        return list.filter(ts => ts && ts.id && !deletedIds.has(ts.id));
+        const list = JSON.parse(cached);
+        if (Array.isArray(list)) {
+          return list.filter((ts: Timesheet) => ts && ts.id && !deletedIds.has(ts.id));
+        }
       }
     } catch (e) {
       console.warn("Could not read local timesheets store", e);
@@ -196,21 +208,24 @@ export default function App() {
     return [];
   });
   const [systemConfig, setSystemConfig] = useState<SystemConfig>(() => {
+    const fallbackConfig: SystemConfig = {
+      currentDagdeel: 'ochtend',
+      activeStaffId: '',
+      teamsWebhookUrl: ''
+    };
     try {
       const env = getDetectedEnvironment();
       const cached = localStorage.getItem(`derm_config_store_${env}`) || localStorage.getItem('derm_config_store');
-      return cached ? JSON.parse(cached) : {
-        currentDagdeel: 'ochtend',
-        activeStaffId: '',
-        teamsWebhookUrl: ''
-      };
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...fallbackConfig, ...parsed };
+        }
+      }
     } catch {
-      return {
-        currentDagdeel: 'ochtend',
-        activeStaffId: '',
-        teamsWebhookUrl: ''
-      };
+      return fallbackConfig;
     }
+    return fallbackConfig;
   });
   const [notifications, setNotifications] = useState<TeamsNotification[]>(() => {
     try {
@@ -218,9 +233,11 @@ export default function App() {
       const env = getDetectedEnvironment();
       const cached = localStorage.getItem(`derm_notifications_store_${env}`) || localStorage.getItem('derm_notifications_store');
       if (cached) {
-        const list: TeamsNotification[] = JSON.parse(cached);
-        // Automatically start each day with clean Teams logs by excluding previous days
-        return list.filter(n => n && getNotificationBelgianDate(n) === todayStr);
+        const list = JSON.parse(cached);
+        if (Array.isArray(list)) {
+          // Automatically start each day with clean Teams logs by excluding previous days
+          return list.filter((n: TeamsNotification) => n && getNotificationBelgianDate(n) === todayStr);
+        }
       }
       return [];
     } catch {

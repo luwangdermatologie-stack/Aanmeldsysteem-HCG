@@ -59,7 +59,7 @@ export default defineConfig(() => {
       buildVersionPlugin(),
       VitePWA({
         registerType: 'prompt',
-        includeAssets: ['favicon.png', 'apple-touch-icon.png', 'icon.svg'],
+        includeAssets: [],
         manifest: {
           id: base,
           name: 'Digitaal Ontvangstsysteem Dermatologie',
@@ -101,11 +101,13 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          skipWaiting: true,
-          clientsClaim: true,
+          // IMPORTANT: Do NOT set skipWaiting: true with registerType: 'prompt'.
+          // Keeping the waiting SW until reload guarantees index.html and its hashed JS/CSS chunks
+          // ALWAYS stay atomically in sync (preventing 404 white screens after GitHub Pages deploys).
           cleanupOutdatedCaches: true,
-          navigateFallback: null,
-          globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
+          navigateFallback: 'index.html',
+          navigateFallbackDenylist: [/^\/api\//, /\/version\.json$/i],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/version.json'],
           runtimeCaching: [
             {
@@ -115,17 +117,6 @@ export default defineConfig(() => {
             {
               urlPattern: /\/api\/.*/i,
               handler: 'NetworkOnly',
-            },
-            {
-              urlPattern: ({ request }) => request.mode === 'navigate',
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'html-pages-cache',
-                networkTimeoutSeconds: 3,
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
             },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -162,6 +153,9 @@ export default defineConfig(() => {
         },
       }),
     ],
+    build: {
+      target: 'es2020',
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

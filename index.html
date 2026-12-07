@@ -17,11 +17,120 @@
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="shortcut icon" href="./favicon.png" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
     <meta name="google" content="notranslate" />
     <title>Digitaal Ontvangstsysteem Dermatologie</title>
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      (function () {
+        window.__hcgAppBooted = false;
+        var bootError = null;
+        var recovering = false;
+
+        function clearSwAndCaches() {
+          var tasks = [];
+          try {
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              tasks.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(regs.map(function (r) { return r.unregister().catch(function () {}); }));
+                }).catch(function () {})
+              );
+            }
+            if ('caches' in window && caches.keys) {
+              tasks.push(
+                caches.keys().then(function (keys) {
+                  return Promise.all(keys.map(function (k) { return caches.delete(k).catch(function () {}); }));
+                }).catch(function () {})
+              );
+            }
+          } catch (e) {}
+          return Promise.all(tasks);
+        }
+
+        function hardReload() {
+          clearSwAndCaches().finally(function () {
+            try {
+              var url = new URL(window.location.href);
+              url.searchParams.set('_hcg_r', String(Date.now()));
+              window.location.replace(url.toString());
+            } catch (e) {
+              window.location.reload();
+            }
+          });
+        }
+
+        function renderFallback(reason) {
+          if (window.__hcgAppBooted) return;
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+          var safeReason = String(reason || 'De applicatie kon niet worden geladen (mogelijk verouderde browsercache of netwerkfout).')
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          root.innerHTML =
+            '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box;">' +
+              '<div style="max-width:480px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 10px 30px rgba(15,23,42,0.08);text-align:center;">' +
+                '<div style="font-size:20px;font-weight:800;color:#0f172a;margin-bottom:8px;">Applicatie wordt hersteld</div>' +
+                '<p style="font-size:14px;color:#475569;margin:0 0 16px;line-height:1.5;">Het scherm kon niet laden (vaak door een recente update in de browsercache). Klik hieronder om de cache te vernieuwen.</p>' +
+                '<pre style="text-align:left;background:#f1f5f9;color:#334155;padding:10px 12px;border-radius:8px;font-size:12px;white-space:pre-wrap;word-break:break-word;margin:0 0 18px;">' + safeReason + '</pre>' +
+                '<button id="hcg-hard-recover-btn" type="button" style="background:#0071E3;color:#ffffff;border:none;border-radius:10px;padding:12px 20px;font-size:14px;font-weight:700;cursor:pointer;width:100%;">Cache Wissen &amp; Opnieuw Laden</button>' +
+              '</div>' +
+            '</div>';
+          var btn = document.getElementById('hcg-hard-recover-btn');
+          if (btn) {
+            btn.addEventListener('click', function () {
+              btn.textContent = 'Bezig met vernieuwen...';
+              btn.disabled = true;
+              try { sessionStorage.removeItem('hcg_auto_recover_ts'); } catch (e) {}
+              hardReload();
+            });
+          }
+        }
+
+        function attemptRecovery(reason) {
+          if (window.__hcgAppBooted || recovering) return;
+          bootError = bootError || reason;
+          var lastTs = 0;
+          try {
+            lastTs = Number(sessionStorage.getItem('hcg_auto_recover_ts') || '0');
+          } catch (e) {}
+          if (Date.now() - lastTs > 60000) {
+            recovering = true;
+            try { sessionStorage.setItem('hcg_auto_recover_ts', String(Date.now())); } catch (e) {}
+            hardReload();
+          } else {
+            renderFallback(bootError);
+          }
+        }
+
+        window.addEventListener('error', function (event) {
+          if (window.__hcgAppBooted) return;
+          var target = event && event.target;
+          if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+            attemptRecovery('Bestand kon niet geladen worden: ' + (target.src || target.href || 'onbekend'));
+            return;
+          }
+          if (event && event.message) {
+            attemptRecovery(event.message);
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function (event) {
+          if (window.__hcgAppBooted) return;
+          var msg = event && event.reason ? (event.reason.message || String(event.reason)) : 'Onverwachte opstartfout';
+          attemptRecovery(msg);
+        });
+
+        setTimeout(function () {
+          if (!window.__hcgAppBooted) {
+            attemptRecovery(bootError || 'Opstart time-out — verouderde versie gedetecteerd.');
+          }
+        }, 6500);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

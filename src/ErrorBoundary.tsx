@@ -78,11 +78,27 @@ class ErrorBoundary extends Component<Props, State> {
               Opnieuw proberen
             </button>
             <button 
-              onClick={() => {
+              onClick={async () => {
                 try {
                   localStorage.clear();
                 } catch {}
-                window.location.reload();
+                try {
+                  if ('serviceWorker' in navigator) {
+                    const regs = await navigator.serviceWorker.getRegistrations();
+                    await Promise.all(regs.map(r => r.unregister().catch(() => {})));
+                  }
+                  if ('caches' in window) {
+                    const keys = await caches.keys();
+                    await Promise.all(keys.map(k => caches.delete(k).catch(() => {})));
+                  }
+                } catch {}
+                try {
+                  const url = new URL(window.location.href);
+                  url.searchParams.set('_hcg_r', String(Date.now()));
+                  window.location.replace(url.toString());
+                } catch {
+                  window.location.reload();
+                }
               }}
               style={{
                 padding: "10px 20px",
@@ -94,7 +110,7 @@ class ErrorBoundary extends Component<Props, State> {
                 fontWeight: "bold"
               }}
             >
-              Cache Wissen & Herladen
+              Cache Wissen &amp; Herladen
             </button>
           </div>
         </div>

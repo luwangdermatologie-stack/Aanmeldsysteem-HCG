@@ -250,7 +250,12 @@ export const LeavePlanningModule: React.FC<LeavePlanningModuleProps> = ({
   const [shiftOverrides, setShiftOverrides] = useState<Record<string, 'dienst' | 'vrij'>>(() => {
     try {
       const cached = localStorage.getItem(getEnvStorageKey('derm_shift_overrides_store')) || localStorage.getItem('derm_shift_overrides_store');
-      if (cached) return JSON.parse(cached);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      }
     } catch (e) {
       console.warn("Could not read shift overrides store", e);
     }
